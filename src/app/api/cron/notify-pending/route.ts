@@ -4,26 +4,19 @@
 // GET /api/cron/notify-pending
 // Protected by Authorization: Bearer {CRON_SECRET}
 //
-// Runs INDEPENDENTLY of the collection pipeline.
-// Two responsibilities:
-//   1. Alert users on Telegram for vacancies that were analyzed
-//      (score >= threshold) but never notified -- e.g. because
-//      Telegram wasn't linked at collection time, or the daily
-//      notification cap was hit on a previous run.
-//   2. Probe HH.ru to check if vacancies older than 3 days are
-//      still open; marks 404s as "closed" to keep the vault fresh.
-//
-// Runs every 2 hours via vercel.json cron schedule.
+// Retries pending AI work and Telegram delivery for recent matches.
+// The production schedule is configured in vercel.json.
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/db";
-import { sendVacancyNotificationToUser } from "@/lib/telegram";
-import { checkVacancyStillOpen } from "@/lib/hhPublicVacancyClient";
 import { safeEqual } from "@/lib/timingSafe";
-import { retryPendingAnalyses, PENDING_AI_STATUSES } from "@/lib/pendingAiRetry";
+import { retryPendingAnalyses, PENDING_AI_MAX_AGE_MS, PENDING_AI_STATUSES } from "@/lib/pendingAiRetry";
 import { toSearchPrefData } from "@/lib/collectionPipeline";
-import type { NormalizedVacancy, HHSalary, AIAnalysisResult } from "@/types";
+import { isProfileConfigured, passesBasicFilter } from "@/lib/ruleFilter";
+import { getProfileVacancyTitleKeywords, matchesProfileVacancyTitle } from "@/lib/scoring";
+import { notifyAnalyzedVacancy } from "@/lib/vacancyTelegramDelivery";
+import type { NormalizedVacancy, HHSalary, AIAnalysisResult, RedFlag } from "@/types";
 
 export const maxDuration = 120;
 
@@ -50,9 +43,22 @@ function toNormalizedVacancy(v: {
   };
 }
 
+function readStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function readRedFlags(value: unknown): RedFlag[] {
+  return Array.isArray(value) ? value.filter((item: unknown): item is RedFlag => (
+    typeof item === "object" && item !== null &&
+    "trigger_text" in item && typeof item.trigger_text === "string" &&
+    "reason" in item && typeof item.reason === "string" &&
+    "severity" in item && (item.severity === "low" || item.severity === "medium" || item.severity === "high")
+  )) : [];
+}
+
 // -- Route --
 
-export async function GET(req: NextRequest) {
+export async function GET(req: NextRequest): Promise<NextResponse> {
   const cronSecret = process.env.CRON_SECRET;
   const authHeader = req.headers.get("authorization") || "";
 
@@ -63,7 +69,8 @@ export async function GET(req: NextRequest) {
   const summary = {
     usersProcessed: 0,
     notificationsSent: 0,
-    vacanciesMarkedClosed: 0,
+    deliveryFailures: 0,
+    candidates: 0,
     aiRetried: 0,
     aiCompleted: 0,
     aiExpired: 0,
@@ -71,6 +78,7 @@ export async function GET(req: NextRequest) {
   };
 
   const deadline = Date.now() + 110_000;
+  const cutoff = new Date(Date.now() - PENDING_AI_MAX_AGE_MS);
 
   try {
     const telegramLinks = await prisma.telegramLink.findMany({
@@ -98,12 +106,14 @@ export async function GET(req: NextRequest) {
           where: { userId, isActive: true },
         });
 
-        if (!pref) continue;
+        if (!pref || !isProfileConfigured(pref)) continue;
+        const searchProfile = toSearchPrefData(pref);
+        const titleKeywords = getProfileVacancyTitleKeywords(searchProfile);
 
         // Re-run AI for vacancies that hit a provider failure earlier, so they can be notified below.
         const retry = await retryPendingAnalyses({
           userId,
-          pref: toSearchPrefData(pref),
+          pref: searchProfile,
           deadline,
         });
         summary.aiRetried += retry.retried;
@@ -113,13 +123,13 @@ export async function GET(req: NextRequest) {
 
         const scoreThreshold = pref.minimumScoreToNotify ?? 70;
         const maxPerDay = pref.maxNotificationsPerDay ?? 20;
-        const lang = language ?? (pref.language as string) ?? "en";
+        const lang = language ?? pref.language ?? "en";
 
         const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
+        todayStart.setUTCHours(0, 0, 0, 0);
 
-        let todayNotifiedCount = await prisma.vacancy.count({
-          where: { userId, status: "notified", updatedAt: { gte: todayStart } },
+        let todayNotifiedCount = await prisma.applicationLog.count({
+          where: { action: "notified", createdAt: { gte: todayStart }, vacancy: { userId } },
         });
 
         if (todayNotifiedCount >= maxPerDay) continue;
@@ -128,15 +138,22 @@ export async function GET(req: NextRequest) {
           where: {
             userId,
             status: "analyzed",
+            createdAt: { gte: cutoff },
             NOT: { hhId: { startsWith: "manual-" } },
+            AND: [
+              { OR: [{ sourceKeyword: null }, { sourceKeyword: { not: "hh-api" } }] },
+              { OR: titleKeywords.map((term) => ({
+                title: { contains: term.replace(/[\\%_]/g, "\\$&"), mode: "insensitive" as const },
+              })) },
+            ],
             analysis: {
               matchScore: { gte: scoreThreshold },
               // Rows still waiting for AI keep a provisional rule score; never alert on those.
               aiStatus: { notIn: PENDING_AI_STATUSES },
             },
           },
-          orderBy: { createdAt: "desc" },
-          take: maxPerDay - todayNotifiedCount,
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: Math.min(100, (maxPerDay - todayNotifiedCount) * 3),
           include: {
             analysis: {
               select: {
@@ -148,51 +165,46 @@ export async function GET(req: NextRequest) {
           },
         });
 
-        console.log(`[NotifyCron] User ${userId}: ${pendingVacancies.length} pending vacancies to notify`);
+        summary.candidates += pendingVacancies.length;
 
         for (const dbVac of pendingVacancies) {
           if (Date.now() > deadline) break;
           if (todayNotifiedCount >= maxPerDay) break;
 
-          // Validity check for vacancies older than 3 days
-          const ageMs = Date.now() - dbVac.createdAt.getTime();
-          const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
-
-          if (ageMs > THREE_DAYS_MS) {
-            const isOpen = await checkVacancyStillOpen(dbVac.hhId);
-            if (!isOpen) {
-              await prisma.vacancy.update({ where: { id: dbVac.id }, data: { status: "closed" } });
-              summary.vacanciesMarkedClosed++;
-              continue;
-            }
-          }
-
+          if (dbVac.createdAt < cutoff || dbVac.sourceKeyword === "hh-api") continue;
           const vacancy = toNormalizedVacancy(dbVac);
+          if (!matchesProfileVacancyTitle(vacancy.title, searchProfile) || !passesBasicFilter(vacancy, searchProfile).passes) continue;
+          const stored = dbVac.analysis;
+          if (!stored) continue;
+          const recommendation = stored.recommendation;
           const analysis: AIAnalysisResult = {
-            match_score: dbVac.analysis?.matchScore ?? 0,
-            recommendation: (dbVac.analysis?.recommendation as "apply" | "maybe" | "skip") ?? "maybe",
-            best_language: ((dbVac.analysis?.bestLanguage ?? "english") as "english" | "russian"),
-            summary: dbVac.analysis?.summary ?? "",
-            match_reasons: (dbVac.analysis?.matchReasons as string[]) ?? [],
-            missing_requirements: (dbVac.analysis?.missingRequirements as string[]) ?? [],
-            red_flags: (dbVac.analysis?.redFlags as any[]) ?? [],
-            cover_letter: dbVac.analysis?.coverLetter ?? "",
-            questions_to_recruiter: (dbVac.analysis?.questions as string[]) ?? [],
-            confidence: dbVac.analysis?.confidence ?? 100,
+            match_score: stored.matchScore,
+            recommendation: recommendation === "apply" || recommendation === "skip" ? recommendation : "maybe",
+            best_language: stored.bestLanguage === "russian" ? "russian" : "english",
+            summary: stored.summary ?? "",
+            match_reasons: readStrings(stored.matchReasons),
+            missing_requirements: readStrings(stored.missingRequirements),
+            red_flags: readRedFlags(stored.redFlags),
+            cover_letter: stored.coverLetter ?? "",
+            questions_to_recruiter: readStrings(stored.questions),
+            confidence: stored.confidence ?? 100,
           };
 
           try {
-            const sent = await sendVacancyNotificationToUser(vacancy, analysis, dbVac.id, telegramChatId, lang);
-            if (sent) {
-              await prisma.vacancy.update({ where: { id: dbVac.id }, data: { status: "notified" } });
-              await prisma.applicationLog.create({
-                data: { vacancyId: dbVac.id, action: "notified", notes: `[NotifyCron] Score: ${dbVac.analysis?.matchScore ?? 0}/100` },
-              });
+            const delivery = await notifyAnalyzedVacancy({
+              userId, profileId: pref.id, vacancyId: dbVac.id, vacancy, analysis, chatId: telegramChatId,
+              language: lang, notes: `[NotifyCron] Score: ${stored.matchScore}/100`,
+            });
+            if (delivery === "sent") {
               todayNotifiedCount++;
               summary.notificationsSent++;
+            } else if (delivery === "failed") {
+              summary.deliveryFailures++;
+              summary.errors++;
             }
           } catch (notifyErr) {
             console.error(`[NotifyCron] Failed to notify vacancy ${dbVac.id}:`, notifyErr);
+            summary.deliveryFailures++;
             summary.errors++;
           }
         }

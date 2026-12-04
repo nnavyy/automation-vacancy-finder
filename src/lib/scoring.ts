@@ -10,6 +10,10 @@
 
 import type { NormalizedVacancy, RuleScoreResult, SearchPreferenceData } from "@/types";
 
+type ProfileTitlePreferences = Pick<SearchPreferenceData, "targetRoles" | "searchKeywordsEn" | "searchKeywordsRu">;
+
+export const MIN_PRE_ANALYSIS_RULE_SCORE = 10;
+
 // ── Fallback Pattern Groups (Used when user preference is not set) ────
 
 const DEFAULT_TITLE_KEYWORDS: string[] = [
@@ -126,10 +130,13 @@ const RELOCATION_KEYWORDS: string[] = [
 
 // ── Helper with Regex Word Boundary ───────────────────────────
 
-function matchesWordBoundary(text: string, keyword: string): boolean {
+function keywordPattern(keyword: string): string {
   const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const regex = new RegExp(`(^|[^a-zA-Zа-яА-Я0-9_])${escaped}([^a-zA-Zа-яА-Я0-9_]|$)`, "i");
-  return regex.test(text);
+  return isPhrase(keyword) ? escaped : `(^|[^a-zA-Zа-яА-Я0-9_])${escaped}([^a-zA-Zа-яА-Я0-9_]|$)`;
+}
+
+function isPhrase(keyword: string): boolean {
+  return /[ +\-]/.test(keyword);
 }
 
 /**
@@ -142,11 +149,29 @@ function matchesAny(text: string, keywords: string[]): boolean {
   return keywords.some((k) => {
     const kLower = k.toLowerCase().trim();
     if (!kLower) return false;
-    if (kLower.includes(" ") || kLower.includes("+") || kLower.includes("-")) {
+    if (isPhrase(kLower)) {
       return lower.includes(kLower);
     }
-    return matchesWordBoundary(text, kLower);
+    return new RegExp(keywordPattern(kLower), "i").test(text);
   });
+}
+
+export function getProfileVacancyTitleKeywords(pref?: ProfileTitlePreferences): string[] {
+  const terms = new Set([
+    ...(pref?.targetRoles ?? []),
+    ...(pref?.searchKeywordsEn ?? []),
+    ...(pref?.searchKeywordsRu ?? []),
+  ].map((term) => term.trim().toLowerCase()).filter(Boolean));
+  return terms.size ? [...terms] : DEFAULT_TITLE_KEYWORDS;
+}
+
+/** Uses the same literal keywords and word boundaries as profile scoring. */
+export function buildProfileVacancyTitlePatterns(pref?: ProfileTitlePreferences): string[] {
+  return getProfileVacancyTitleKeywords(pref).map(keywordPattern);
+}
+
+export function matchesProfileVacancyTitle(title: string, pref?: ProfileTitlePreferences): boolean {
+  return matchesAny(title, getProfileVacancyTitleKeywords(pref));
 }
 
 // ── Dynamic Scorer ────────────────────────────────────────────
@@ -187,14 +212,7 @@ export function calculateRuleScore(
   const fullText = `${title} ${description} ${snippetText}`;
 
   // ── 1. TARGET ROLE & KEYWORDS MATCH (+25) ───────────────────
-  const roleKeywords = [
-    ...(pref?.targetRoles ?? []),
-    ...(pref?.searchKeywordsEn ?? []),
-    ...(pref?.searchKeywordsRu ?? []),
-  ].filter(Boolean);
-
-  const effectiveTitleKeywords = roleKeywords.length > 0 ? roleKeywords : DEFAULT_TITLE_KEYWORDS;
-  if (matchesAny(title, effectiveTitleKeywords)) {
+  if (matchesProfileVacancyTitle(title, pref)) {
     score += 25;
     reasons.push(`+25 Title matches target roles / keywords`);
   } else if (pref?.targetRoles && pref.targetRoles.length > 0) {

@@ -14,10 +14,10 @@ import { fetchVacancyJsonLd, MAX_VACANCIES_PER_USER } from "@/lib/hhPublicVacanc
 import { getPoolVacancies } from "@/lib/vacancyPool";
 import { buildSearchQueries } from "@/lib/queryBuilder";
 import { passesBasicFilter, isProfileConfigured } from "@/lib/ruleFilter";
-import { calculateRuleScore } from "@/lib/scoring";
+import { calculateRuleScore, MIN_PRE_ANALYSIS_RULE_SCORE } from "@/lib/scoring";
 import { getSimilarFeedbackExamples } from "@/lib/feedbackLearning";
 import { analyzeVacancy } from "@/lib/aiAnalyzer";
-import { sendVacancyNotificationToUser } from "@/lib/telegram";
+import { notifyAnalyzedVacancy } from "@/lib/vacancyTelegramDelivery";
 import { isSafePublicUrl } from "@/lib/security";
 import type { NormalizedVacancy, SearchPreferenceData } from "@/types";
 
@@ -73,6 +73,7 @@ export interface PipelineResult {
     ignored: number;
     analyzed: number;
     notified: number;
+    notificationFailures?: number;
     errors: number;
     aiChargesUsed?: number;
   };
@@ -135,7 +136,7 @@ export async function runCollectionPipeline(
   }
 
   activePipelineCount++;
-  const summary = { processed: 0, saved: 0, ignored: 0, analyzed: 0, notified: 0, errors: 0, aiChargesUsed: 0 };
+  const summary = { processed: 0, saved: 0, ignored: 0, analyzed: 0, notified: 0, notificationFailures: 0, errors: 0, aiChargesUsed: 0 };
   let vacancies: NormalizedVacancy[] = [];
   try {
     const pref = toSearchPrefData(prefRaw);
@@ -182,12 +183,7 @@ export async function runCollectionPipeline(
       data: { collectionStatus: { running: true, processed: 0, analyzed: 0, saved: 0, total: vacancies.length, startedAt } },
     });
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-
-    let todayNotifiedCount = await prisma.vacancy.count({
-      where: { userId, status: "notified", updatedAt: { gte: todayStart } },
-    });
+    let notificationTail: Promise<unknown> = Promise.resolve();
 
     // ── Step 3: Per-vacancy concurrent pipeline ─────────────────
     const CONCURRENCY = 5;
@@ -251,10 +247,12 @@ export async function runCollectionPipeline(
 
         const existing = await prisma.vacancy.findFirst({
           where: { hhId: vacancy.hhId, userId },
+          select: { id: true, status: true, descriptionHash: true, analysis: { select: { id: true } } },
         });
+        const reconsider = existing?.status === "low_priority" && !existing.analysis;
 
         // Soft cap reached: only already-stored vacancies may continue
-        if (!existing && activeVacancyCount >= MAX_VACANCIES_PER_USER) {
+        if ((!existing || reconsider) && activeVacancyCount >= MAX_VACANCIES_PER_USER) {
           summary.processed++;
           await reportProgress();
           return;
@@ -263,10 +261,10 @@ export async function runCollectionPipeline(
         if (existing) {
           summary.processed++;
           await reportProgress();
-          if (existing.status !== "new") return;
-          if (existing.descriptionHash === vacancy.descriptionHash) return;
+          if (existing.status !== "new" && !reconsider) return;
+          dbVacancyId = existing.id;
 
-          const updated = await prisma.vacancy.update({
+          if (reconsider || existing.descriptionHash !== (vacancy.descriptionHash ?? null)) await prisma.vacancy.update({
             where: { id: existing.id },
             data: {
               title:           vacancy.title,
@@ -286,9 +284,10 @@ export async function runCollectionPipeline(
               rawData:         (vacancy.rawData as object)      ?? null,
               sourceKeyword:   vacancy.sourceKeyword    ?? null,
               status:          "new",
+              filterReason:    null,
             },
           });
-          dbVacancyId = updated.id;
+          if (reconsider) activeVacancyCount++;
         } else {
           const created = await prisma.vacancy.create({
             data: {
@@ -330,7 +329,7 @@ export async function runCollectionPipeline(
               filterReason: filterResult.reason ?? null,
             },
           });
-          if (!existing) activeVacancyCount--;
+          activeVacancyCount--;
           summary.ignored++;
           await reportProgress();
           return;
@@ -338,11 +337,11 @@ export async function runCollectionPipeline(
 
         // ── Rule score pre-check on basic snippet/title ────────
         const preScore = calculateRuleScore(vacancy, pref);
-        if (preScore.score < 10) {
-          if (!existing) activeVacancyCount--;
+        if (preScore.score < MIN_PRE_ANALYSIS_RULE_SCORE) {
+          activeVacancyCount--;
           await prisma.vacancy.update({
             where: { id: dbVacancyId },
-            data: { status: "low_priority" },
+            data: { status: "low_priority", filterReason: `Initial rule score ${preScore.score}/100` },
           });
           await reportProgress();
           return;
@@ -374,8 +373,10 @@ export async function runCollectionPipeline(
         // ── Rule score check after enrichment ──────────────────
         const ruleScore = calculateRuleScore(vacancy, pref);
         if (ruleScore.score < 20) {
-          if (!existing) activeVacancyCount--;
-          await prisma.vacancy.update({ where: { id: dbVacancyId }, data: { status: "low_priority" } });
+          activeVacancyCount--;
+          await prisma.vacancy.update({ where: { id: dbVacancyId }, data: {
+            status: "low_priority", filterReason: `Enriched rule score ${ruleScore.score}/100`,
+          } });
           await reportProgress();
           return;
         }
@@ -447,26 +448,18 @@ export async function runCollectionPipeline(
 
         // ── Telegram notification ──────────────────────────────
         const isPendingAi = aiStatus === "pending_ai" || aiStatus === "pending_limit";
-        const shouldNotify =
-          !isPendingAi &&
-          analysis.match_score >= pref.minimumScoreToNotify &&
-          todayNotifiedCount < pref.maxNotificationsPerDay;
-
-        if (shouldNotify && chatId) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const userLang = telegramLink?.language || (pref as any).language || (pref.coverLetterLanguage === "Russian" ? "ru" : "en");
-          const sent = await sendVacancyNotificationToUser(vacancy, analysis, dbVacancyId, chatId, userLang);
-          if (sent) {
-            await prisma.vacancy.update({ where: { id: dbVacancyId }, data: { status: "notified" } });
-            await prisma.applicationLog.create({
-              data: {
-                vacancyId: dbVacancyId,
-                action: "notified",
-                notes: `Score: ${analysis.match_score}/100, Provider: ${provider} (${model})`,
-              },
-            });
-            todayNotifiedCount++;
-            summary.notified++;
+        if (!isPendingAi && analysis.match_score >= pref.minimumScoreToNotify && chatId) {
+          const userLang = telegramLink?.language || prefRaw.language || (pref.coverLetterLanguage === "Russian" ? "ru" : "en");
+          const delivery = notificationTail.then(() => Date.now() + 10_000 < deadline ? notifyAnalyzedVacancy({
+            userId, profileId: prefRaw.id, vacancyId: dbVacancyId, vacancy, analysis, chatId, language: userLang,
+            notes: `Score: ${analysis.match_score}/100, Provider: ${provider} (${model})`,
+          }) : "skipped");
+          notificationTail = delivery.catch(() => undefined);
+          const outcome = await delivery;
+          if (outcome === "sent") summary.notified++;
+          if (outcome === "failed") {
+            summary.notificationFailures++;
+            summary.errors++;
           }
         }
       } catch (err) {

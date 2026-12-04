@@ -100,6 +100,7 @@ export async function sendMessage(
   }
 
   try {
+    const signal = AbortSignal.timeout(8_000);
     const payload: Record<string, unknown> = {
       chat_id: chatId,
       text,
@@ -117,6 +118,7 @@ export async function sendMessage(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal,
       }
     );
 
@@ -137,6 +139,7 @@ export async function sendMessage(
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(retryPayload),
+            signal,
           }
         );
         if (retryRes.ok) {
@@ -150,7 +153,7 @@ export async function sendMessage(
 
     return true;
   } catch (error) {
-    console.error("[Telegram] sendMessage threw an unexpected error:", error);
+    console.error("[Telegram] sendMessage failed:", error instanceof Error ? error.name : "UnknownError");
     return false;
   }
 }

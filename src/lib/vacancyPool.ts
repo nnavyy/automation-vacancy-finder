@@ -2,18 +2,25 @@
 // Shared Vacancy Pool & Load-Balanced Multi-User Fan-Out
 // ============================================================
 // One HH crawl per query is cached in PoolVacancy and shared across
-// all users whose profile matches either the query or related keywords.
+// all users whose profile matches the vacancy title or related query keywords.
 // Includes staleness-prioritized load balancing so no single user
 // monopolizes HH.ru crawl bandwidth.
 // ============================================================
 
+import type { PoolVacancy, PrismaClient } from "@prisma/client";
 import prisma from "@/lib/db";
 import {
   collectAllVacancies,
   checkVacancyStillOpen,
   MAX_VACANCIES_PER_USER,
 } from "@/lib/hhPublicVacancyClient";
-import { buildProfileRelatedKeywords } from "@/lib/ruleFilter";
+import { buildProfileRelatedKeywords, passesBasicFilter } from "@/lib/ruleFilter";
+import {
+  buildProfileVacancyTitlePatterns,
+  calculateRuleScore,
+  matchesProfileVacancyTitle,
+  MIN_PRE_ANALYSIS_RULE_SCORE,
+} from "@/lib/scoring";
 import type { HHSalary, NormalizedVacancy, SearchPreferenceData } from "@/types";
 
 const POOL_TTL_MS = 4 * 60 * 60 * 1000;          // refresh a query every 4h
@@ -21,6 +28,7 @@ const POOL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // drop rows not seen for 7 day
 const POOL_MAX_ROWS = 6000;
 const POOL_READ_LIMIT = MAX_VACANCIES_PER_USER + 50; // 250 candidates for 200 per-profile cap
 const OPEN_CHECK_BATCH = 40;
+const CYRILLIC_UPPER = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
 
 // Load-balancing charge limits per sync tick
 const MAX_STALE_QUERIES_PER_TICK = 6;
@@ -129,46 +137,78 @@ export async function refreshStalePoolQueries(
 }
 
 /**
- * Returns up to POOL_READ_LIMIT vacancies for a profile from our central PoolVacancy vault.
- * Spreads vacancies across users by matching both exact `queries` tags AND profile-related
- * title keywords (including adjacent roles like Web Design, UI/UX, and Vibe Coding).
+ * Shortlists fresh, unprocessed candidates with the profile's explicit title matches first.
+ * Other related matches compete for the remaining slots and pass the same preliminary filters.
  */
 export async function getPoolVacancies(
   pref: SearchPreferenceData,
   queries: string[],
 ): Promise<NormalizedVacancy[]> {
   await refreshStalePoolQueries(pref, queries);
+  return getCachedPoolVacancies(prisma, pref, queries);
+}
 
+/** Reads the existing pool without refreshing it, including inside a read-only transaction. */
+export async function getCachedPoolVacancies(
+  db: Pick<PrismaClient, "$queryRaw">,
+  pref: SearchPreferenceData,
+  queries: string[],
+): Promise<NormalizedVacancy[]> {
   const relatedTerms = buildProfileRelatedKeywords(pref).slice(0, 25);
+  const titlePatterns = buildProfileVacancyTitlePatterns(pref);
+  const cutoff = new Date(Date.now() - POOL_MAX_AGE_MS);
+  const rows = await db.$queryRaw<PoolVacancy[]>`
+    SELECT candidate.*
+    FROM (
+      SELECT pool.*, folded.title AS folded_title, folded.title ~ ANY(${titlePatterns}::text[]) AS title_match
+      FROM pool_vacancies AS pool
+      CROSS JOIN LATERAL (
+        SELECT lower(translate(pool.title, ${CYRILLIC_UPPER}, ${CYRILLIC_UPPER.toLowerCase()})) AS title
+      ) AS folded
+      WHERE pool."lastSeenAt" >= ${cutoff}
+        AND NOT ('hh-api' = ANY(pool.queries))
+        AND NOT EXISTS (
+          SELECT 1 FROM vacancies AS prior
+          WHERE prior."userId" = ${pref.userId ?? null}::text AND prior."hhId" = pool."hhId"
+            AND (prior.status NOT IN ('new', 'low_priority') OR (
+              prior.status = 'low_priority' AND EXISTS (
+                SELECT 1 FROM vacancy_analyses AS analysis WHERE analysis."vacancyId" = prior.id
+              )
+            ))
+        )
+    ) AS candidate
+    WHERE candidate.title_match OR candidate.queries && ${queries}::text[]
+      OR EXISTS (
+        SELECT 1 FROM unnest(${relatedTerms}::text[]) AS related(term)
+        WHERE strpos(candidate.folded_title, related.term) > 0
+      )
+    ORDER BY candidate.title_match DESC, candidate."lastSeenAt" DESC, candidate."hhId" DESC
+    LIMIT ${POOL_READ_LIMIT}
+  `;
 
-  const rows = await prisma.poolVacancy.findMany({
-    where: {
-      OR: [
-        { queries: { hasSome: queries } },
-        ...relatedTerms.map((term) => ({
-          title: { contains: term, mode: "insensitive" as const },
-        })),
-      ],
-    },
-    orderBy: { lastSeenAt: "desc" },
-    take: POOL_READ_LIMIT,
+  const ranked = rows.flatMap((r) => {
+    const vacancy: NormalizedVacancy = {
+      hhId: r.hhId,
+      title: r.title,
+      company: r.company ?? undefined,
+      area: r.area ?? undefined,
+      salary: (r.salary as HHSalary | null) ?? undefined,
+      url: r.url ?? undefined,
+      applyUrl: r.url ?? undefined,
+      apiUrl: `https://api.hh.ru/vacancies/${r.hhId}`,
+      description: r.description ?? undefined,
+      descriptionHash: r.descriptionHash ?? undefined,
+      sourceKeyword: r.queries[0] ?? pref.targetRoles?.[0] ?? "pool",
+      rawData: r.hasFullDescription ? ({ poolFull: true } as never) : undefined,
+      snippet: { requirement: r.description ?? undefined },
+    };
+    if (!passesBasicFilter(vacancy, pref).passes) return [];
+    const score = calculateRuleScore(vacancy, pref).score;
+    if (score < MIN_PRE_ANALYSIS_RULE_SCORE) return [];
+    return [{ vacancy, score, titleMatch: Number(matchesProfileVacancyTitle(vacancy.title, pref)) }];
   });
 
-  return rows.map((r) => ({
-    hhId: r.hhId,
-    title: r.title,
-    company: r.company ?? undefined,
-    area: r.area ?? undefined,
-    salary: (r.salary as HHSalary | null) ?? undefined,
-    url: r.url ?? undefined,
-    applyUrl: r.url ?? undefined,
-    apiUrl: `https://api.hh.ru/vacancies/${r.hhId}`,
-    description: r.description ?? undefined,
-    descriptionHash: r.descriptionHash ?? undefined,
-    sourceKeyword: r.queries[0] ?? pref.targetRoles?.[0] ?? "pool",
-    rawData: r.hasFullDescription ? ({ poolFull: true } as never) : undefined,
-    snippet: { requirement: r.description ?? undefined },
-  }));
+  return ranked.sort((a, b) => b.titleMatch - a.titleMatch || b.score - a.score).map(({ vacancy }) => vacancy);
 }
 
 /** Deletes stale/closed/over-cap pool rows and expired query markers. */
