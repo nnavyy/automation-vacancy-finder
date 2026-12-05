@@ -8,9 +8,10 @@
 // ============================================================
 
 import type { PoolVacancy, PrismaClient } from "@prisma/client";
+import { setTimeout as delay } from "node:timers/promises";
 import prisma from "@/lib/db";
 import {
-  collectAllVacancies,
+  collectVacanciesForQuery,
   checkVacancyStillOpen,
   MAX_VACANCIES_PER_USER,
 } from "@/lib/hhPublicVacancyClient";
@@ -33,17 +34,13 @@ const CYRILLIC_UPPER = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪ
 // Load-balancing charge limits per sync tick
 const MAX_STALE_QUERIES_PER_TICK = 6;
 const REFRESH_CONCURRENCY = 2;
+const MAX_REFRESH_TIME_MS = 8_000;
 
 const queryKey = (q: string) => `113|${q.trim().toLowerCase()}`;
 
-async function refreshSingleQuery(pref: SearchPreferenceData, query: string): Promise<number> {
+async function refreshSingleQuery(pref: SearchPreferenceData, query: string, deadline: number): Promise<number> {
   const key = queryKey(query);
-  const found = await collectAllVacancies({
-    ...pref,
-    targetRoles: [query],
-    searchKeywordsEn: [],
-    searchKeywordsRu: [],
-  });
+  const { vacancies: found, completed } = await collectVacanciesForQuery(pref, query, deadline);
   const ids = found.map((v) => v.hhId);
 
   if (ids.length > 0) {
@@ -71,11 +68,13 @@ async function refreshSingleQuery(pref: SearchPreferenceData, query: string): Pr
     });
   }
 
-  await prisma.poolQuery.upsert({
-    where: { key },
-    create: { key, fetchedAt: new Date() },
-    update: { fetchedAt: new Date() },
-  });
+  if (completed) {
+    await prisma.poolQuery.upsert({
+      where: { key },
+      create: { key, fetchedAt: new Date() },
+      update: { fetchedAt: new Date() },
+    });
+  }
 
   return ids.length;
 }
@@ -88,9 +87,9 @@ async function refreshSingleQuery(pref: SearchPreferenceData, query: string): Pr
 export async function refreshStalePoolQueries(
   pref: SearchPreferenceData,
   queries: string[],
-  maxQueriesToCrawl = MAX_STALE_QUERIES_PER_TICK,
+  deadline: number,
 ): Promise<number> {
-  if (queries.length === 0) return 0;
+  if (queries.length === 0 || Date.now() >= deadline) return 0;
 
   const uniqueQueries = Array.from(new Set(queries.map((q) => q.trim()).filter(Boolean)));
   const keys = uniqueQueries.map(queryKey);
@@ -112,7 +111,7 @@ export async function refreshStalePoolQueries(
       const timeB = markerMap.get(queryKey(b)) ?? 0;
       return timeA - timeB;
     })
-    .slice(0, maxQueriesToCrawl);
+    .slice(0, MAX_STALE_QUERIES_PER_TICK);
 
   if (staleQueries.length === 0) return 0;
 
@@ -121,12 +120,16 @@ export async function refreshStalePoolQueries(
   const workers = Array.from(
     { length: Math.min(REFRESH_CONCURRENCY, staleQueries.length) },
     async () => {
-      while (nextIdx < staleQueries.length) {
+      while (nextIdx < staleQueries.length && Date.now() < deadline) {
         const q = staleQueries[nextIdx++];
         try {
-          totalIngested += await refreshSingleQuery(pref, q);
+          totalIngested += await refreshSingleQuery(pref, q, deadline);
         } catch (err) {
           console.error(`[Pool] refresh failed for "${q}":`, err);
+        }
+        const remaining = deadline - Date.now();
+        if (nextIdx < staleQueries.length && remaining > 0) {
+          await delay(Math.min(600 + Math.random() * 400, remaining));
         }
       }
     },
@@ -143,8 +146,15 @@ export async function refreshStalePoolQueries(
 export async function getPoolVacancies(
   pref: SearchPreferenceData,
   queries: string[],
+  options: { deadline?: number } = {},
 ): Promise<NormalizedVacancy[]> {
-  await refreshStalePoolQueries(pref, queries);
+  const now = Date.now();
+  const remaining = (options.deadline ?? Infinity) - now;
+  // Keep most of each profile's time for matching, analysis, and delivery.
+  const refreshDeadline = now + Math.min(MAX_REFRESH_TIME_MS, Math.floor(remaining / 4));
+  await refreshStalePoolQueries(pref, queries, refreshDeadline).catch(() => {
+    console.warn("[Pool] Refresh unavailable; using cached listings.");
+  });
   return getCachedPoolVacancies(prisma, pref, queries);
 }
 

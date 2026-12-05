@@ -79,4 +79,12 @@ describe("automatic Telegram vacancy delivery", () => {
       userId: input.userId, isActive: true, telegramChatId: input.chatId,
     } }));
   });
+
+  it("requires a high stored rule score and labels a pending analysis as rule based", async () => {
+    expect(await notifyAnalyzedVacancy({ ...input, scoreSource: "rules" })).toBe("sent");
+    expect(mocks.findVacancy).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      analysis: { ruleScore: { gte: 75 }, aiStatus: { in: ["pending_ai", "pending_limit"] } },
+    }) }));
+    expect(mocks.send).toHaveBeenCalledWith(input.vacancy, analysis, input.vacancyId, input.chatId, "en", "rules");
+  });
 });

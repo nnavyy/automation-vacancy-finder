@@ -68,15 +68,17 @@ export async function buildAnalysisPrompt(
   vacancy: NormalizedVacancy,
   similarFeedback?: SimilarFeedbackExample[],
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pref?: any
+  pref?: any,
+  deadline = Infinity,
 ): Promise<string> {
   // ── Fetch / Use Cached Portfolio ─────────────────────────
   let portfolioContent = "";
+  const portfolioBudget = Math.min(5000, deadline - Date.now());
   if (pref?.cachedPortfolioContent) {
     portfolioContent = `\n\n<candidate_portfolio_context>\n${pref.cachedPortfolioContent}\n</candidate_portfolio_context>`;
-  } else if (pref?.portfolioUrl && isSafePublicUrl(pref.portfolioUrl)) {
+  } else if (portfolioBudget > 0 && pref?.portfolioUrl && isSafePublicUrl(pref.portfolioUrl)) {
     try {
-      const res = await fetchPublicPage(pref.portfolioUrl, 5000);
+      const res = await fetchPublicPage(pref.portfolioUrl, portfolioBudget);
       if (res.ok) {
         const html = await res.text();
         const text = html.replace(/<[^>]*>?/gm, " ").replace(/\s\s+/g, " ").trim().slice(0, 1500);
@@ -429,6 +431,7 @@ export interface CoverLetterOptions {
   /** Free-text user preference, e.g. "make it shorter". Sanitized before use. */
   instruction?: string;
   maxTokens?: number;
+  deadline?: number;
 }
 
 /**
@@ -446,6 +449,8 @@ export async function generateCoverLetter(
   pref?: any,
   options: CoverLetterOptions = {}
 ): Promise<string> {
+  if (Date.now() >= (options.deadline ?? Infinity)) return buildRuleBasedResult(vacancy, pref).cover_letter;
+
   const candidateName = pref?.name || "Applicant";
   const skillsRaw = pref?.requiredSkills;
   const requiredSkills = Array.isArray(skillsRaw) && skillsRaw.length > 0
@@ -497,6 +502,7 @@ Writing rules (humanizer):
     prompt,
     requestType: "cover_letter",
     maxTokens: options.maxTokens ?? 600,
+    deadline: options.deadline,
   });
 
   if (aiResult.isRateLimited || !aiResult.content.trim()) {
@@ -525,20 +531,26 @@ export async function analyzeVacancy(
   vacancy: NormalizedVacancy,
   similarFeedback: SimilarFeedbackExample[] = [],
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  pref?: any
+  pref?: any,
+  options: { deadline?: number } = {},
 ): Promise<{
   analysis: AIAnalysisResult;
   provider: string;
   model: string;
   aiStatus: AIStatus;
 }> {
-  const prompt = await buildAnalysisPrompt(vacancy, similarFeedback, pref);
+  const { deadline } = options;
+  if (Date.now() >= (deadline ?? Infinity)) {
+    return { analysis: buildRuleBasedResult(vacancy, pref), provider: "rule_based", model: "none", aiStatus: "pending_ai" };
+  }
+  const prompt = await buildAnalysisPrompt(vacancy, similarFeedback, pref, deadline);
 
   // ── Step 1: Call AI provider chain (Stage 1: Fast compact scoring) ──
   const aiResult = await callAI({
     prompt,
     requestType: "analyze",
     maxTokens: 500, // Compact Stage 1 token limit saves ~1500 output tokens per call
+    deadline,
   });
 
   // ── Step 2: Handle total AI failure / rate limits ─────────
@@ -562,7 +574,7 @@ export async function analyzeVacancy(
     // ── Step 4: Stage 2 auto-generation for high-score vacancies ──
     if (analysis.match_score >= AUTO_COVER_LETTER_MIN_SCORE && !analysis.cover_letter?.trim()) {
       try {
-        analysis.cover_letter = await generateCoverLetter(vacancy, analysis, pref);
+        analysis.cover_letter = await generateCoverLetter(vacancy, analysis, pref, { deadline });
       } catch (clErr) {
         console.warn("[Analyzer] Stage 2 cover letter generation failed, using fallback:", clErr);
         analysis.cover_letter = buildRuleBasedResult(vacancy, pref).cover_letter;

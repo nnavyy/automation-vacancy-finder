@@ -16,7 +16,7 @@ import { buildSearchQueries } from "@/lib/queryBuilder";
 import { passesBasicFilter, isProfileConfigured } from "@/lib/ruleFilter";
 import { calculateRuleScore, MIN_PRE_ANALYSIS_RULE_SCORE } from "@/lib/scoring";
 import { getSimilarFeedbackExamples } from "@/lib/feedbackLearning";
-import { analyzeVacancy } from "@/lib/aiAnalyzer";
+import { analyzeVacancy, buildRuleBasedResult } from "@/lib/aiAnalyzer";
 import { notifyAnalyzedVacancy } from "@/lib/vacancyTelegramDelivery";
 import { isSafePublicUrl } from "@/lib/security";
 import type { NormalizedVacancy, SearchPreferenceData } from "@/types";
@@ -83,7 +83,7 @@ export interface PipelineResult {
 
 export async function runCollectionPipeline(
   userId: string,
-  options?: { maxDurationMs?: number; maxAiCalls?: number }
+  options?: { maxDurationMs?: number; maxAiCalls?: number; concurrency?: number }
 ): Promise<PipelineResult> {
   const maxDurationMs = options?.maxDurationMs ?? 240_000;
   const maxAiCalls = options?.maxAiCalls ?? 35;
@@ -92,6 +92,7 @@ export async function runCollectionPipeline(
   // ── Step 1: Load user's active SearchPreference ───────────
   const prefRaw = await prisma.searchPreference.findFirst({
     where: { userId, isActive: true },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
   });
 
   if (!prefRaw) {
@@ -167,7 +168,7 @@ export async function runCollectionPipeline(
 
     // ── Step 2: Collect vacancies from shared PoolVacancy vault ──
     try {
-      vacancies = await getPoolVacancies(pref, buildSearchQueries(pref));
+      vacancies = await getPoolVacancies(pref, buildSearchQueries(pref), { deadline });
     } catch (err) {
       console.error("[Pipeline] getPoolVacancies failed:", err);
       return {
@@ -186,7 +187,7 @@ export async function runCollectionPipeline(
     let notificationTail: Promise<unknown> = Promise.resolve();
 
     // ── Step 3: Per-vacancy concurrent pipeline ─────────────────
-    const CONCURRENCY = 5;
+    const CONCURRENCY = options?.concurrency ?? 5;
     let lastDbStatusUpdate = Date.now();
 
     const reportProgress = async (force = false) => {
@@ -348,8 +349,8 @@ export async function runCollectionPipeline(
         }
 
         // ── Enrich with full description if available ──────────
-        if (vacancy.url && !(vacancy.rawData as { poolFull?: boolean } | undefined)?.poolFull) {
-          const fullDesc = await fetchVacancyJsonLd(vacancy.url);
+        if (vacancy.url && Date.now() + 20_000 < deadline && !(vacancy.rawData as { poolFull?: boolean } | undefined)?.poolFull) {
+          const fullDesc = await fetchVacancyJsonLd(vacancy.url, deadline - 16_000);
           if (fullDesc && fullDesc.length > (vacancy.description?.length || 0)) {
             vacancy.description = fullDesc;
             vacancy.descriptionHash = crypto.createHash("md5").update(fullDesc).digest("hex");
@@ -399,25 +400,19 @@ export async function runCollectionPipeline(
           },
         });
 
-        // ── Load-Balanced AI Charge Check ──────────────────────
-        // If this user run has consumed its per-tick AI charge quota, leave the vacancy
-        // in `pending_ai` so the background retry worker or next sync tick enriches it
-        // without starving other users on the platform.
-        if (summary.aiChargesUsed >= maxAiCalls) {
-          await prisma.vacancy.update({ where: { id: dbVacancyId }, data: { status: "analyzed" } });
-          summary.analyzed++;
-          await reportProgress();
-          return;
+        // Reserve delivery time even when analysis providers exhaust their time or quota.
+        const aiDeadline = Math.min(Date.now() + 20_000, deadline - (chatId ? 14_000 : 4_000));
+        let evaluation: Awaited<ReturnType<typeof analyzeVacancy>>;
+        if (summary.aiChargesUsed < maxAiCalls && Date.now() + 1_000 < aiDeadline) {
+          summary.aiChargesUsed++;
+          const { positive, negative } = await getSimilarFeedbackExamples(vacancy, pref.userId);
+          evaluation = await analyzeVacancy(vacancy, [...positive, ...negative], pref, { deadline: aiDeadline });
+        } else {
+          evaluation = { analysis: buildRuleBasedResult(vacancy, pref), provider: "rule_based", model: "local", aiStatus: "pending_limit" };
         }
-        summary.aiChargesUsed++;
-
-        // ── AI analysis ────────────────────────────────────────
-        const { positive, negative } = await getSimilarFeedbackExamples(vacancy, pref.userId);
-        const { analysis, provider, model, aiStatus } = await analyzeVacancy(
-          vacancy,
-          [...positive, ...negative],
-          pref
-        );
+        const { provider, model, aiStatus } = evaluation;
+        const isPendingAi = aiStatus === "pending_ai" || aiStatus === "pending_limit";
+        const analysis = isPendingAi ? buildRuleBasedResult(vacancy, pref) : evaluation.analysis;
 
         const analysisData = {
           matchScore:          analysis.match_score,
@@ -447,13 +442,17 @@ export async function runCollectionPipeline(
         await reportProgress();
 
         // ── Telegram notification ──────────────────────────────
-        const isPendingAi = aiStatus === "pending_ai" || aiStatus === "pending_limit";
-        if (!isPendingAi && analysis.match_score >= pref.minimumScoreToNotify && chatId) {
+        const safeRuleMatch = !isPendingAi || (passesBasicFilter(vacancy, pref).passes && analysis.recommendation !== "skip" &&
+          !analysis.red_flags.some((flag) => flag.severity === "high"));
+        if (safeRuleMatch && analysis.match_score >= pref.minimumScoreToNotify && chatId) {
           const userLang = telegramLink?.language || prefRaw.language || (pref.coverLetterLanguage === "Russian" ? "ru" : "en");
-          const delivery = notificationTail.then(() => Date.now() + 10_000 < deadline ? notifyAnalyzedVacancy({
+          const delivery = notificationTail.then(() => notifyAnalyzedVacancy({
             userId, profileId: prefRaw.id, vacancyId: dbVacancyId, vacancy, analysis, chatId, language: userLang,
-            notes: `Score: ${analysis.match_score}/100, Provider: ${provider} (${model})`,
-          }) : "skipped");
+            deadline,
+            ...(isPendingAi ? { scoreSource: "rules" } : {}),
+            notes: isPendingAi ? `Rule-based score: ${analysis.match_score}/100; AI pending`
+              : `Score: ${analysis.match_score}/100, Provider: ${provider} (${model})`,
+          }));
           notificationTail = delivery.catch(() => undefined);
           const outcome = await delivery;
           if (outcome === "sent") summary.notified++;

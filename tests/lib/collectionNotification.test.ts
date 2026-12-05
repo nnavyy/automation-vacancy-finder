@@ -14,7 +14,9 @@ vi.mock("@/lib/db", () => ({ default: {
 } }));
 vi.mock("@/lib/vacancyPool", () => ({ getPoolVacancies: mocks.pool }));
 vi.mock("@/lib/feedbackLearning", () => ({ getSimilarFeedbackExamples: async () => ({ positive: [], negative: [] }) }));
-vi.mock("@/lib/aiAnalyzer", () => ({ analyzeVacancy: mocks.analyze }));
+vi.mock("@/lib/aiAnalyzer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/aiAnalyzer")>(), analyzeVacancy: mocks.analyze,
+}));
 vi.mock("@/lib/vacancyTelegramDelivery", () => ({ notifyAnalyzedVacancy: mocks.notify }));
 
 import { runCollectionPipeline } from "@/lib/collectionPipeline";
@@ -62,4 +64,21 @@ it("does not send when analysis is still pending or when the score is below the 
   mocks.analyze.mockResolvedValueOnce({ analysis: { ...analysis, match_score: 74 }, aiStatus: "completed" });
   await runCollectionPipeline("user-a");
   expect(mocks.notify).not.toHaveBeenCalled();
+});
+
+it("sends a qualifying rule-based alert after reserving time for delivery", async () => {
+  mocks.profile.mockResolvedValueOnce({
+    id: "profile-a", userId: "user-a", targetRoles: ["Frontend Engineer"], minimumScoreToNotify: 75,
+    requiredSkills: ["TypeScript"], experience: ["between1And3"], workFormat: ["remote"],
+  });
+  mocks.pool.mockResolvedValueOnce([{ ...candidate, experience: "between1And3", schedule: "remote", salary: { from: 100_000, currency: "RUR" } }]);
+  mocks.analyze.mockResolvedValueOnce({ analysis, aiStatus: "pending_ai", provider: "rule_based", model: "local" });
+  expect(await runCollectionPipeline("user-a", { maxDurationMs: 45_000, concurrency: 2 })).toMatchObject({
+    success: true, data: { analyzed: 1, notified: 1 },
+  });
+  expect(mocks.pool).toHaveBeenCalledWith(expect.anything(), expect.anything(), { deadline: expect.any(Number) });
+  expect(mocks.analyze).toHaveBeenCalledWith(expect.anything(), [], expect.anything(), { deadline: expect.any(Number) });
+  expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({
+    scoreSource: "rules", deadline: expect.any(Number), analysis: expect.objectContaining({ match_score: 85 }),
+  }));
 });

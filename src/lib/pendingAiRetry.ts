@@ -2,9 +2,8 @@
 // Pending AI retry sweep
 // ============================================================
 // Vacancies whose AI analysis failed (provider timeout / rate limit) are saved
-// with aiStatus "pending_ai" and are NOT notified. This sweep re-runs the
-// analysis for a bounded number of them per cron run so they eventually get
-// a real score and a Telegram alert.
+// with aiStatus "pending_ai". This sweep revisits a bounded number of jobs,
+// including jobs already sent as provisional rule-based matches.
 //
 // Bounded by: per-run `limit`, the caller's `deadline`, and a 3-day age cut-off.
 // Rows older than the cut-off are finalized as "rule_based_only" so they are
@@ -55,6 +54,8 @@ export async function retryPendingAnalyses(opts: {
 }): Promise<RetryResult> {
   const { userId, pref, deadline, limit = 5 } = opts;
   const result: RetryResult = { retried: 0, completed: 0, expired: 0, errors: 0 };
+  if (Date.now() >= deadline) return result;
+
   const cutoff = new Date(Date.now() - PENDING_AI_MAX_AGE_MS);
 
   // 1. Finalize stale rows so they stop being retried.
@@ -71,8 +72,9 @@ export async function retryPendingAnalyses(opts: {
   const rows = await prisma.vacancy.findMany({
     where: {
       userId,
-      status: "analyzed",
+      status: { in: ["analyzed", "notified"] },
       createdAt: { gte: cutoff },
+      OR: [{ sourceKeyword: null }, { sourceKeyword: { not: "hh-api" } }],
       analysis: { aiStatus: { in: PENDING_AI_STATUSES } },
     },
     orderBy: { createdAt: "desc" },
@@ -80,7 +82,8 @@ export async function retryPendingAnalyses(opts: {
   });
 
   for (const row of rows) {
-    if (Date.now() > deadline) break;
+    if (Date.now() >= deadline) break;
+    if (row.sourceKeyword === "hh-api") continue;
     result.retried++;
     try {
       const vacancy = toNormalizedVacancy(row);
@@ -88,7 +91,8 @@ export async function retryPendingAnalyses(opts: {
       const { analysis, provider, model, aiStatus } = await analyzeVacancy(
         vacancy,
         [...positive, ...negative],
-        pref
+        pref,
+        { deadline },
       );
 
       // Still failing: leave as pending_ai for the next sweep.

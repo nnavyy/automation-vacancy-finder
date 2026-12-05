@@ -108,4 +108,91 @@ describe("scheduled Telegram notifications", () => {
     expect(mock.vacancies).not.toHaveBeenCalled();
     expect(mock.delivery).not.toHaveBeenCalled();
   });
+
+  it("delivers the same posting independently to each eligible account's linked chat", async () => {
+    const configuredLinks = [
+      { userId: "a", telegramChatId: "chat-a", language: "en", isActive: true },
+      { userId: "b", telegramChatId: "chat-b", language: "ru", isActive: true },
+      { userId: "inactive", telegramChatId: "stale-chat", language: "en", isActive: false },
+      { userId: "unlinked", telegramChatId: null, language: "en", isActive: true },
+    ];
+    mock.links.mockImplementation(async ({ where }) => configuredLinks.filter((link) => (
+      link.isActive === where.isActive && link.telegramChatId !== where.telegramChatId.not
+    )));
+    mock.profile.mockImplementation(async ({ where }) => ({ ...profile, id: `profile-${where.userId}` }));
+    mock.vacancies.mockImplementation(async ({ where }) => [
+      { ...row(`stored-${where.userId}`, "Senior Frontend Engineer"), hhId: "12345" },
+      row(`off-profile-${where.userId}`, "Designer"),
+      row(`old-${where.userId}`, "Frontend Engineer", { daysOld: 4 }),
+    ]);
+
+    const response = await GET(request());
+
+    expect(await response.json()).toMatchObject({ summary: { usersProcessed: 2, notificationsSent: 2, deliveryFailures: 0 } });
+    expect(mock.delivery).toHaveBeenCalledTimes(2);
+    expect(mock.delivery).toHaveBeenCalledWith(expect.objectContaining({
+      userId: "a", profileId: "profile-a", vacancyId: "stored-a", chatId: "chat-a", language: "en",
+      vacancy: expect.objectContaining({ hhId: "12345" }),
+    }));
+    expect(mock.delivery).toHaveBeenCalledWith(expect.objectContaining({
+      userId: "b", profileId: "profile-b", vacancyId: "stored-b", chatId: "chat-b", language: "ru",
+      vacancy: expect.objectContaining({ hhId: "12345" }),
+    }));
+  });
+
+  it("processes ready alerts for all linked accounts before a slow AI retry can exhaust the run", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-04T06:00:00Z"));
+    try {
+      mock.links.mockResolvedValue([
+        { userId: "a", telegramChatId: "chat-a", language: "en" },
+        { userId: "b", telegramChatId: "chat-b", language: "en" },
+      ]);
+      mock.profile.mockImplementation(async ({ where }) => ({ ...profile, id: `profile-${where.userId}` }));
+      mock.vacancies.mockImplementation(async ({ where }) => [row(`ready-${where.userId}`, "Frontend Engineer")]);
+      mock.delivery.mockImplementation(async (input) => input.userId === "a" ? "failed" : "sent");
+      mock.retryAi.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 111_000);
+        return { retried: 1, completed: 0, expired: 0, errors: 0 };
+      });
+
+      const response = await GET(request());
+
+      expect(await response.json()).toMatchObject({ summary: { usersProcessed: 2, notificationsSent: 1, deliveryFailures: 1 } });
+      expect(mock.delivery).toHaveBeenCalledWith(expect.objectContaining({ vacancyId: "ready-b", chatId: "chat-b" }));
+      expect(mock.retryAi).toHaveBeenCalled();
+      expect(Math.max(...mock.delivery.mock.invocationCallOrder)).toBeLessThan(mock.retryAi.mock.invocationCallOrder[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("alerts on a fresh pending analysis only when current rules meet the account threshold", async () => {
+    const strongMatch = {
+      ...row("rules-match", "Frontend Engineer", { description: "English-speaking remote intern role using React" }),
+      salary: { from: 140000, currency: "RUR" },
+    };
+    const pending = { ...strongMatch.analysis, aiStatus: "pending_ai", ruleScore: 90 };
+    mock.vacancies.mockResolvedValue([
+      { ...strongMatch, analysis: pending },
+      { ...row("stale-rules", "Frontend Engineer", { daysOld: 4 }), analysis: pending },
+      { ...row("off-profile-rules", "Designer"), analysis: pending },
+      { ...row("weak-rules", "Frontend Engineer"), analysis: pending },
+      { ...strongMatch, id: "stored-below-threshold", analysis: { ...pending, ruleScore: 74 } },
+    ]);
+
+    const response = await GET(request());
+
+    expect(mock.vacancies).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      analysis: { OR: [
+        { matchScore: { gte: 75 }, aiStatus: { notIn: ["pending_ai", "pending_limit"] } },
+        { ruleScore: { gte: 75 }, aiStatus: { in: ["pending_ai", "pending_limit"] } },
+      ] },
+    }) }));
+    expect(mock.delivery).toHaveBeenCalledTimes(1);
+    expect(mock.delivery).toHaveBeenCalledWith(expect.objectContaining({
+      vacancyId: "rules-match", scoreSource: "rules", analysis: expect.objectContaining({ match_score: 90 }),
+    }));
+    expect(await response.json()).toMatchObject({ summary: { notificationsSent: 1 } });
+  });
 });

@@ -3,20 +3,22 @@ import type { SearchPreferenceData } from "@/types";
 
 const mocks = vi.hoisted(() => ({
   refreshMarkers: vi.fn(),
+  markRefreshed: vi.fn(),
+  collectQuery: vi.fn(),
   shortlistQuery: vi.fn<(statement: TemplateStringsArray, ...params: unknown[]) => Promise<unknown[]>>(),
   readLegacyRows: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
   default: {
-    poolQuery: { findMany: mocks.refreshMarkers },
+    poolQuery: { findMany: mocks.refreshMarkers, upsert: mocks.markRefreshed },
     poolVacancy: { findMany: mocks.readLegacyRows },
     $queryRaw: mocks.shortlistQuery,
   },
 }));
 
 vi.mock("@/lib/hhPublicVacancyClient", () => ({
-  collectAllVacancies: vi.fn(),
+  collectVacanciesForQuery: mocks.collectQuery,
   checkVacancyStillOpen: vi.fn(),
   MAX_VACANCIES_PER_USER: 200,
 }));
@@ -56,6 +58,7 @@ describe("vacancy pool shortlist", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.refreshMarkers.mockResolvedValue([{ key: "113|frontend developer", fetchedAt: new Date() }]);
+    mocks.collectQuery.mockResolvedValue({ vacancies: [], completed: true });
   });
 
   it("prioritizes literal title matches inside the bounded database query", async () => {
@@ -90,5 +93,31 @@ describe("vacancy pool shortlist", () => {
     const candidates = await getPoolVacancies(profile, ["Frontend Developer"]);
 
     expect(candidates.map(({ hhId }) => hhId)).toEqual(["20", "10", "30"]);
+  });
+
+  it("reserves analysis time and falls back to the cached pool after an incomplete refresh", async () => {
+    const now = Date.now();
+    mocks.refreshMarkers.mockResolvedValue([]);
+    mocks.collectQuery.mockResolvedValue({ vacancies: [], completed: false });
+    mocks.shortlistQuery.mockResolvedValue([listing("10", "Frontend Developer", "React developer, remote.")]);
+
+    const candidates = await getPoolVacancies(profile, ["Frontend Developer"], { deadline: now + 20_000 });
+
+    expect(candidates.map(({ hhId }) => hhId)).toEqual(["10"]);
+    expect(mocks.collectQuery).toHaveBeenCalledOnce();
+    expect(mocks.collectQuery).toHaveBeenCalledWith(profile, "Frontend Developer", expect.any(Number));
+    const refreshDeadline = mocks.collectQuery.mock.calls[0][2] as number;
+    expect(refreshDeadline).toBeLessThan(now + 6_000);
+    expect(mocks.markRefreshed).not.toHaveBeenCalled();
+  });
+
+  it("uses cache without an RSS request when the collection deadline is exhausted", async () => {
+    mocks.refreshMarkers.mockResolvedValue([]);
+    mocks.shortlistQuery.mockResolvedValue([]);
+
+    await getPoolVacancies(profile, ["Frontend Developer"], { deadline: Date.now() - 1 });
+
+    expect(mocks.collectQuery).not.toHaveBeenCalled();
+    expect(mocks.shortlistQuery).toHaveBeenCalledOnce();
   });
 });

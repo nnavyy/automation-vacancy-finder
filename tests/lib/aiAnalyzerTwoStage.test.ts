@@ -67,6 +67,22 @@ describe("analyzeVacancy: two-stage routing", () => {
     expect(res.analysis.cover_letter).toBe("Hello, I build TypeScript services.");
   });
 
+  it("passes the same deadline through both stages", async () => {
+    mockedCallAI.mockResolvedValueOnce(ok(stage1(85))).mockResolvedValueOnce(ok("Short letter."));
+    const deadline = Date.now() + 1000;
+    const res = await analyzeVacancy(vacancy, [], {}, { deadline });
+    expect(res.aiStatus).toBe("completed");
+    expect(mockedCallAI.mock.calls.map(([options]) => options.deadline)).toEqual([deadline, deadline]);
+  });
+
+  it("returns the rule-based result without reaching a provider after the deadline", async () => {
+    mockedCallAI.mockResolvedValueOnce(ok(stage1(74)));
+    const res = await analyzeVacancy(vacancy, [], {}, { deadline: Date.now() - 1 });
+    expect(res.aiStatus).toBe("pending_ai");
+    expect(res.provider).toBe("rule_based");
+    expect(mockedCallAI).not.toHaveBeenCalled();
+  });
+
   it("returns pending_ai (not rule_based_only) when providers are unavailable", async () => {
     mockedCallAI.mockResolvedValueOnce({
       content: "",

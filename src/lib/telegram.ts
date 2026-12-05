@@ -122,14 +122,12 @@ export async function sendMessage(
       }
     );
 
-    if (!response.ok) {
-      const body = await response.text().catch(() => "(unreadable)");
-      console.error(
-        `[Telegram] sendMessage failed — HTTP ${response.status}: ${body}`
-      );
+    const body: { ok?: unknown; description?: unknown } | null = await response.json().catch(() => null);
+    if (!response.ok || body?.ok !== true) {
+      console.error(`[Telegram] sendMessage rejected — HTTP ${response.status}`);
 
       // If HTML parse fails, retry without parse_mode
-      if (response.status === 400 && body.includes("can't parse")) {
+      if (response.status === 400 && typeof body?.description === "string" && body.description.includes("can't parse")) {
         console.log("[Telegram] Retrying without HTML parse_mode...");
         const retryPayload = { ...payload, parse_mode: undefined };
         delete retryPayload.parse_mode;
@@ -142,7 +140,8 @@ export async function sendMessage(
             signal,
           }
         );
-        if (retryRes.ok) {
+        const retryBody: { ok?: unknown } | null = await retryRes.json().catch(() => null);
+        if (retryRes.ok && retryBody?.ok === true) {
           console.log("[Telegram] Retry without HTML succeeded");
           return true;
         }
@@ -187,7 +186,8 @@ export function buildVacancyNotificationPayload(
   vacancy: NormalizedVacancy,
   rawAnalysis: AIAnalysisResult | Record<string, unknown> | null | undefined,
   vacancyId: string,
-  lang: string = "en"
+  lang: string = "en",
+  scoreSource: "analysis" | "rules" = "analysis",
 ): { message: string; replyMarkup: object } {
   const isRu = lang === "ru" || lang === "Russian";
   const analysis = rawAnalysis || {};
@@ -294,6 +294,10 @@ export function buildVacancyNotificationPayload(
     `<b>${isRu ? "Язык отклика:" : "Suggested language:"}</b> ${escapeHtml(String(bestLang))}`,
     `<b>${isRu ? "Превью письма:" : "Cover letter preview:"}</b>\n<i>${escapeHtml(coverPreview)}</i>`,
   ];
+  if (scoreSource === "rules") {
+    requiredBlocks[1] = `<b>${isRu ? "Оценка по правилам:" : "Rule-based match:"}</b> ${score}/100\n${isRu ? "Анализ ИИ ещё не завершён." : "AI review is pending."}`;
+    optionalBlocks.length = 0;
+  }
 
   const MESSAGE_LIMIT = 4000;
   const build = () => [...requiredBlocks, ...optionalBlocks].join("\n\n");
@@ -367,13 +371,15 @@ export async function sendVacancyNotificationToUser(
   analysis: AIAnalysisResult | any,
   vacancyId: string,
   chatId: string,
-  lang: string = "en"
+  lang: string = "en",
+  scoreSource: "analysis" | "rules" = "analysis",
 ): Promise<boolean> {
   const { message, replyMarkup } = buildVacancyNotificationPayload(
     vacancy,
     analysis,
     vacancyId,
-    lang
+    lang,
+    scoreSource,
   );
   return sendMessage(message, replyMarkup, chatId);
 }

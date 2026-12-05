@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import prisma from "@/lib/db";
+import { PENDING_AI_MAX_AGE_MS, PENDING_AI_STATUSES } from "@/lib/pendingAiRetry";
 import { isProfileConfigured } from "@/lib/ruleFilter";
 import { matchesProfileVacancyTitle } from "@/lib/scoring";
 import { sendVacancyNotificationToUser } from "@/lib/telegram";
@@ -16,6 +17,8 @@ type Delivery = {
   chatId: string;
   language: string;
   notes: string;
+  scoreSource?: "rules";
+  deadline?: number;
 };
 
 function strings(value: Prisma.JsonValue): string[] {
@@ -24,8 +27,9 @@ function strings(value: Prisma.JsonValue): string[] {
 
 /** Serializes automatic sends per account across collection and the retry cron. */
 export async function notifyAnalyzedVacancy(input: Delivery): Promise<"sent" | "failed" | "skipped"> {
-  const { userId, profileId, vacancyId, vacancy, analysis, chatId, language, notes } = input;
-  if (!chatId || vacancy.sourceKeyword === "hh-api") return "skipped";
+  const { userId, profileId, vacancyId, vacancy, analysis, chatId, language, notes, scoreSource, deadline = Infinity } = input;
+  if (!chatId || vacancy.sourceKeyword === "hh-api" || Date.now() + 8_000 >= deadline) return "skipped";
+  if (scoreSource === "rules" && (analysis.recommendation === "skip" || analysis.red_flags.some((flag) => flag.severity === "high"))) return "skipped";
 
   const key = `telegram-notify:user:${userId}`;
   const expiry = new Date(Date.now() + DELIVERY_LEASE_MS);
@@ -53,19 +57,22 @@ export async function notifyAnalyzedVacancy(input: Delivery): Promise<"sent" | "
       prisma.vacancy.findFirst({
         where: {
           id: vacancyId, userId, status: "analyzed", NOT: { hhId: { startsWith: "manual-" } },
+          createdAt: { gte: new Date(Date.now() - PENDING_AI_MAX_AGE_MS) },
           OR: [{ sourceKeyword: null }, { sourceKeyword: { not: "hh-api" } }],
-          analysis: { matchScore: { gte: profile.minimumScoreToNotify }, aiStatus: { notIn: ["pending_ai", "pending_limit"] } },
+          analysis: scoreSource === "rules"
+            ? { ruleScore: { gte: profile.minimumScoreToNotify }, aiStatus: { in: PENDING_AI_STATUSES } }
+            : { matchScore: { gte: profile.minimumScoreToNotify }, aiStatus: { notIn: PENDING_AI_STATUSES } },
         },
         select: { title: true },
       }),
       prisma.applicationLog.count({ where: { action: "notified", createdAt: { gte: dayStart }, vacancy: { userId } } }),
     ]);
-    if (!current || deliveredToday >= profile.maxNotificationsPerDay || Date.now() + 10_000 >= expiry.getTime()) return "skipped";
+    if (!current || deliveredToday >= profile.maxNotificationsPerDay || Date.now() + 8_000 >= Math.min(expiry.getTime(), deadline)) return "skipped";
     if (!matchesProfileVacancyTitle(current.title, {
       targetRoles: strings(profile.targetRoles), searchKeywordsEn: strings(profile.searchKeywordsEn), searchKeywordsRu: strings(profile.searchKeywordsRu),
     })) return "skipped";
 
-    if (!(await sendVacancyNotificationToUser(vacancy, analysis, vacancyId, chatId, language))) return "failed";
+    if (!(await sendVacancyNotificationToUser(vacancy, analysis, vacancyId, chatId, language, scoreSource))) return "failed";
     await prisma.$transaction([
       prisma.vacancy.updateMany({ where: { id: vacancyId, userId, status: "analyzed" }, data: { status: "notified" } }),
       prisma.applicationLog.create({ data: { vacancyId, action: "notified", notes } }),

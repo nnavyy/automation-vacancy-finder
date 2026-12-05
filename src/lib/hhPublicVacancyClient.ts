@@ -17,7 +17,6 @@ import type {
   SearchPreferenceData,
   HHSalary,
 } from "@/types";
-import { buildSearchQueries } from "@/lib/queryBuilder";
 
 // ── Constants ─────────────────────────────────────────────────
 
@@ -26,9 +25,6 @@ const HH_RSS_BASE = "https://hh.ru/search/vacancy/rss";
 /** Browser-like User-Agent to avoid DDoS-Guard blocks */
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
-/** Polite delay between different query strings (with jitter applied) */
-const QUERY_DELAY_MS = 800;
 
 /** Max RSS pages to fetch per query (RSS returns ~20 items per page) */
 const MAX_PAGES_PER_QUERY = 3;
@@ -45,13 +41,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Sleeps for QUERY_DELAY_MS with ±30% random jitter to spread load
- * when multiple users run collection concurrently.
- */
-function delayWithJitter(): Promise<void> {
-  const jitter = (Math.random() - 0.5) * 0.6 * QUERY_DELAY_MS; // ±30%
-  return sleep(Math.max(200, QUERY_DELAY_MS + jitter));
+async function waitWithinDeadline(ms: number, deadline: number): Promise<boolean> {
+  if (Date.now() + ms >= deadline) return false;
+  await sleep(ms);
+  return Date.now() < deadline;
 }
 
 /**
@@ -217,13 +210,14 @@ function extractVacancyId(url: string): string {
  * @param query - Search query string
  * @param pref  - Active search preferences
  * @param page  - Page number (0-indexed)
- * @returns Array of parsed RSS items
+ * @returns Parsed RSS items, or null when the page could not be refreshed.
  */
 async function fetchRSSPage(
   query: string,
   pref: SearchPreferenceData,
-  page: number
-): Promise<RSSItem[]> {
+  page: number,
+  deadline: number,
+): Promise<RSSItem[] | null> {
   const params: Record<string, string | number> = {
     text: query,
     page,
@@ -241,16 +235,20 @@ async function fetchRSSPage(
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const timeout = Math.floor(Math.min(15_000, deadline - Date.now()));
+    if (timeout <= 0) return null;
     try {
       const response = await axios.get(HH_RSS_BASE, {
         params,
         headers: { "User-Agent": USER_AGENT },
-        timeout: 15000,
+        timeout,
+        signal: AbortSignal.timeout(timeout),
         validateStatus: () => true,
       });
 
       if (response.status === 200) {
-        return parseRSSItems(String(response.data));
+        const body = String(response.data);
+        return /<rss(?:\s|>)/i.test(body) ? parseRSSItems(body) : null;
       }
 
       // Rate-limited or server error — backoff and retry
@@ -259,18 +257,18 @@ async function fetchRSSPage(
         console.warn(
           `[HH RSS] ${response.status} on query "${query}" page ${page} — backoff ${Math.round(backoffMs)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`
         );
-        await sleep(backoffMs);
+        if (attempt === MAX_RETRIES || !(await waitWithinDeadline(backoffMs, deadline))) return null;
         continue;
       }
 
       console.warn(
         `[HH RSS] Non-200 status ${response.status} for query "${query}" page ${page}`
       );
-      return [];
+      return null;
     } catch (error) {
       lastError = error;
       if (attempt < MAX_RETRIES) {
-        await sleep(800 * (attempt + 1));
+        if (!(await waitWithinDeadline(800 * (attempt + 1), deadline))) return null;
       }
     }
   }
@@ -279,7 +277,7 @@ async function fetchRSSPage(
     `[HH RSS] Error fetching query "${query}" page ${page} after ${MAX_RETRIES + 1} attempts:`,
     lastError instanceof Error ? lastError.message : lastError
   );
-  return [];
+  return null;
 }
 
 // ── Normalize ─────────────────────────────────────────────────
@@ -288,14 +286,17 @@ async function fetchRSSPage(
  * Fetches the vacancy page HTML and extracts the JSON-LD description.
  * This provides the full job requirements which the RSS feed lacks.
  */
-export async function fetchVacancyJsonLd(url: string): Promise<string | null> {
+export async function fetchVacancyJsonLd(url: string, deadline = Infinity): Promise<string | null> {
+  const timeout = Math.floor(Math.min(4_000, deadline - Date.now()));
+  if (timeout <= 0) return null;
   try {
     const response = await axios.get(url, {
       headers: {
         "User-Agent": USER_AGENT,
         "Accept": "text/html",
       },
-      timeout: 4000,
+      timeout,
+      signal: AbortSignal.timeout(timeout),
       validateStatus: () => true,
     });
 
@@ -354,66 +355,28 @@ function normalizeRSSItem(
 // ── Main Collection Function ──────────────────────────────────
 
 /**
- * Collects all vacancies from HH.ru using the RSS feed.
- *
- * For each search keyword (EN + RU):
- *   1. Fetch up to MAX_PAGES_PER_QUERY pages from RSS
- *   2. Parse and normalize each vacancy
- *   3. Deduplicate across all keywords by hhId
- *
- * @param pref - Active search preferences
- * @returns Deduplicated array of NormalizedVacancy objects
+ * Collects and deduplicates pages for one cache key. A partial refresh can
+ * populate the cache while leaving the marker stale for a later run.
  */
-export async function collectAllVacancies(
-  pref: SearchPreferenceData
-): Promise<NormalizedVacancy[]> {
-  const queries = buildSearchQueries(pref);
-  const seenIds = new Set<string>();
-  const allVacancies: NormalizedVacancy[] = [];
-
-  console.log(
-    `[HH RSS] Starting collection with ${queries.length} keywords...`
-  );
-
-  const CONCURRENT_QUERIES = 3;
-  let nextQueryIdx = 0;
-
-  const runQueryWorker = async () => {
-    while (nextQueryIdx < queries.length) {
-      const query = queries[nextQueryIdx++];
-      console.log(`[HH RSS] Query: "${query}"`);
-
-      for (let page = 0; page < MAX_PAGES_PER_QUERY; page++) {
-        const items = await fetchRSSPage(query, pref, page);
-        if (items.length === 0) break;
-
-        for (const item of items) {
-          const hhId = extractVacancyId(item.link);
-          if (seenIds.has(hhId)) continue;
-          seenIds.add(hhId);
-          allVacancies.push(normalizeRSSItem(item, query));
-        }
-
-        // RSS pages return ~20 items; if fewer than 15, there is no subsequent page
-        if (items.length < 15) break;
-
-        await sleep(150);
-      }
-
-      // Apply QUERY_DELAY_MS with jitter between queries (was previously just sleep(200))
-      await delayWithJitter();
+export async function collectVacanciesForQuery(
+  pref: SearchPreferenceData,
+  query: string,
+  deadline: number,
+): Promise<{ vacancies: NormalizedVacancy[]; completed: boolean }> {
+  const vacancies = new Map<string, NormalizedVacancy>();
+  for (let page = 0; page < MAX_PAGES_PER_QUERY; page++) {
+    const items = await fetchRSSPage(query, pref, page, deadline);
+    if (!items) return { vacancies: [...vacancies.values()], completed: false };
+    for (const item of items) {
+      const hhId = extractVacancyId(item.link);
+      if (!vacancies.has(hhId)) vacancies.set(hhId, normalizeRSSItem(item, query));
     }
-  };
 
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENT_QUERIES, queries.length) }, runQueryWorker)
-  );
-
-  console.log(
-    `[HH RSS] Collection complete — ${allVacancies.length} unique vacancies found.`
-  );
-
-  return allVacancies;
+    // Short pages end pagination. A full last page completes the bounded scan.
+    if (items.length < 15 || page + 1 === MAX_PAGES_PER_QUERY) break;
+    if (!(await waitWithinDeadline(150, deadline))) return { vacancies: [...vacancies.values()], completed: false };
+  }
+  return { vacancies: [...vacancies.values()], completed: true };
 }
 
 // ── Vacancy Validity Probe ────────────────────────────────────

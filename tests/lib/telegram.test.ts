@@ -188,4 +188,10 @@ describe("telegram.ts - Multi-Tenant Isolation in sendMessage", () => {
       })
     );
   });
+
+  it("does not treat an HTTP 200 without a successful Telegram acknowledgement as delivered", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "test-bot-token";
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ok: false, description: "Fixture rejection" }));
+    expect(await sendMessage("Fixture", undefined, "user-specific-chat-id")).toBe(false);
+  });
 });

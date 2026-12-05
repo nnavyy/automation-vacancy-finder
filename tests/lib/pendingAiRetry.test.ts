@@ -67,7 +67,7 @@ describe("retryPendingAnalyses", () => {
     });
   });
 
-  it("updates completed analysis when retry succeeds", async () => {
+  it("finishes AI for an already notified vacancy with the same deadline", async () => {
     const mockVacancyRow = {
       id: "vac-1",
       hhId: "111",
@@ -87,6 +87,7 @@ describe("retryPendingAnalyses", () => {
       descriptionHash: "hash123",
       sourceKeyword: "react",
       createdAt: new Date(),
+      status: "notified",
     };
 
     (mockedDb.vacancy.findMany as any).mockResolvedValueOnce([mockVacancyRow]);
@@ -108,16 +109,24 @@ describe("retryPendingAnalyses", () => {
       aiStatus: "completed",
     });
 
+    const deadline = Date.now() + 10000;
     const result = await retryPendingAnalyses({
       userId,
       pref,
-      deadline: Date.now() + 10000,
+      deadline,
       limit: 5,
     });
 
     expect(result.retried).toBe(1);
     expect(result.completed).toBe(1);
     expect(result.errors).toBe(0);
+    expect(mockedDb.vacancy.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        status: { in: ["analyzed", "notified"] },
+        OR: [{ sourceKeyword: null }, { sourceKeyword: { not: "hh-api" } }],
+      }),
+    }));
+    expect(mockedAnalyze.mock.calls[0]?.[3]).toEqual({ deadline });
 
     expect(mockedDb.vacancyAnalysis.update).toHaveBeenCalledWith({
       where: { vacancyId: "vac-1" },

@@ -8,6 +8,7 @@ export interface CallAIOptions {
   systemPrompt?: string;
   requestType: string;
   maxTokens?: number;
+  deadline?: number;
 }
 
 export interface AICallResult {
@@ -42,6 +43,31 @@ const modelGetters = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+class AIHttpError extends Error {
+  constructor(readonly status: number, readonly retiredModel = false) {
+    super(`AI HTTP ${status}`);
+  }
+}
+
+function retiredModelReplacement(provider: Provider, model: string): string | undefined {
+  if (provider === "groq" && model === "llama-3.3-70b-versatile") return "openai/gpt-oss-120b";
+  if (provider === "gemini" && model === "gemini-1.5-flash") return "gemini-3.1-flash-lite";
+}
+
+async function readProviderFailure(provider: Provider, model: string, response: Response): Promise<AIHttpError> {
+  const { status } = response;
+  if (!retiredModelReplacement(provider, model) || ![400, 404, 410].includes(status)) return new AIHttpError(status);
+
+  const body: unknown = await response.json().catch(() => null);
+  if (!isRecord(body) || !isRecord(body.error)) return new AIHttpError(status);
+
+  const { code, status: providerStatus, message } = body.error;
+  const retired = provider === "groq"
+    ? code === "model_decommissioned" || code === "model_not_found"
+    : status === 404 && providerStatus === "NOT_FOUND" && typeof message === "string" && message.includes(`models/${model}`);
+  return new AIHttpError(status, retired);
 }
 
 function readTextParts(value: unknown): string {
@@ -105,7 +131,7 @@ async function callProvider(provider: Provider, model: string, apiKey: string, o
   }
   const response = await fetch(endpoints[provider], { method: "POST", headers, body: JSON.stringify(body), signal });
   // Do not log upstream bodies: they can echo credentials or candidate data.
-  if (!response.ok) throw new Error(`AI HTTP ${response.status}`);
+  if (!response.ok) throw await readProviderFailure(provider, model, response);
   const data: unknown = await response.json();
   const content = readReply(data, provider);
   if (!content) throw new Error("AI provider returned no final answer");
@@ -120,25 +146,33 @@ export async function callAI(options: CallAIOptions): Promise<AICallResult> {
     process.env.AI_PROVIDER_FALLBACK_2 || "gemini",
     ...PROVIDERS,
   ].map((provider) => provider.toLowerCase().trim()))).filter(isProvider);
-  const deadline = Date.now() + 45_000;
+  const deadline = Math.min(Date.now() + 45_000, options.deadline ?? Infinity);
   for (const provider of chain) {
     const apiKey = process.env[`${provider.toUpperCase()}_API_KEY`]?.trim();
-    if (!apiKey || apiKey.includes("...") || apiKey.startsWith("your-") || Date.now() >= deadline) continue;
-    const model = modelGetters[provider]();
-    const controller = new AbortController();
-    const timeoutMs = Math.min(25_000, deadline - Date.now());
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const content = await callProvider(provider, model, apiKey, options, controller.signal);
-      await logAIUsage(provider, model, options.requestType, "success");
-      return { content, provider, model, isRateLimited: false };
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : "AI request failed";
-      const rateLimited = /429|quota|rate.limit/i.test(message);
-      await logAIUsage(provider, model, options.requestType, rateLimited ? "rate_limited" : "error", controller.signal.aborted ? "Request timed out" : "Upstream request failed");
-    } finally {
-      clearTimeout(timer);
-      controller.abort();
+    if (!apiKey || apiKey.includes("...") || apiKey.startsWith("your-")) continue;
+    const configuredModel = modelGetters[provider]();
+    const replacement = retiredModelReplacement(provider, configuredModel);
+    const models = replacement ? [configuredModel, replacement] : [configuredModel];
+    for (const model of models) {
+      const timeoutMs = Math.min(25_000, deadline - Date.now());
+      if (timeoutMs <= 0) break;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const content = await callProvider(provider, model, apiKey, options, controller.signal);
+        await logAIUsage(provider, model, options.requestType, "success");
+        return { content, provider, model, isRateLimited: false };
+      } catch (error: unknown) {
+        const httpFailure = error instanceof AIHttpError ? error : undefined;
+        const status = httpFailure?.status === 429 ? "rate_limited" : "error";
+        const reason = httpFailure?.message ?? (controller.signal.aborted ? "Request timed out" : "Upstream request failed");
+        await logAIUsage(provider, model, options.requestType, status, reason);
+        if (!httpFailure?.retiredModel) break;
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
+      }
     }
   }
   return { content: "", provider: "rule_based", model: "none", isRateLimited: true };

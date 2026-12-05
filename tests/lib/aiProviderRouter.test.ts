@@ -45,6 +45,36 @@ describe("service-managed AI routing", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("does not reach any provider after an absolute deadline", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "server-key");
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: "OK" } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await callAI({ prompt: "Test", requestType: "analyze", deadline: Date.now() - 1 });
+    expect(result.isRateLimited).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("aborts a provider at the caller deadline without starting its fallback", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("OPENAI_API_KEY", "server-key");
+    vi.stubEnv("DEEPSEEK_API_KEY", "server-key");
+    const fetchMock = vi.fn((_url: string, options: RequestInit) => (
+      new Promise<Response>((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => reject(new Error("Aborted")), { once: true });
+      })
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = callAI({ prompt: "Test", requestType: "analyze", deadline: Date.now() + 100 });
+    await vi.advanceTimersByTimeAsync(101);
+    const attempts = fetchMock.mock.calls.map(([, init]) => init.signal?.aborted);
+    // Unblock the prior implementation so a regression gives a deterministic assertion failure.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await result).toMatchObject({ isRateLimited: true });
+    expect(attempts).toEqual([true]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("ignores legacy customer keys, models, endpoints, and routing", async () => {
     vi.stubEnv("OPENAI_API_KEY", "server-key");
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: "OK" } }] }));
@@ -76,6 +106,41 @@ describe("service-managed AI routing", () => {
     const result = await callAI({ prompt: "Test", requestType: "analyze" });
     expect(result.content).toBe("Recovered");
     expect(result.provider).toBe("deepseek");
+  });
+
+  it.each([
+    { provider: "groq", retired: "llama-3.3-70b-versatile", replacement: "openai/gpt-oss-120b", status: 400, error: { code: "model_decommissioned" }, payload: { choices: [{ message: { content: "Recovered" } }] } },
+    { provider: "gemini", retired: "gemini-1.5-flash", replacement: "gemini-3.1-flash-lite", status: 404, error: { status: "NOT_FOUND", message: "models/gemini-1.5-flash is not found for API version v1beta" }, payload: { candidates: [{ content: { parts: [{ text: "Recovered" }] } }] } },
+  ])("retries a documented retired $provider model after definitive unavailability", async ({ provider, retired, replacement, status, error, payload }) => {
+    vi.stubEnv("AI_PROVIDER_PRIMARY", provider);
+    vi.stubEnv(`${provider.toUpperCase()}_API_KEY`, "server-key");
+    vi.stubEnv(`AI_MODEL_${provider.toUpperCase()}`, retired);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error }, { status }))
+      .mockResolvedValueOnce(Response.json(payload));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await callAI({ prompt: "Test", requestType: "analyze" })).toMatchObject({ model: replacement, content: "Recovered" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains the working Enterprise Groq model configured by the operator", async () => {
+    vi.stubEnv("AI_PROVIDER_PRIMARY", "groq");
+    vi.stubEnv("GROQ_API_KEY", "server-key");
+    vi.stubEnv("AI_MODEL_GROQ", "llama-3.3-70b-versatile");
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: "OK" } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await callAI({ prompt: "Test", requestType: "analyze" })).toMatchObject({ model: "llama-3.3-70b-versatile" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not switch models after a provider credential error", async () => {
+    vi.stubEnv("AI_PROVIDER_PRIMARY", "groq");
+    vi.stubEnv("GROQ_API_KEY", "server-key");
+    vi.stubEnv("AI_MODEL_GROQ", "llama-3.3-70b-versatile");
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ error: { code: "invalid_api_key" } }, { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await callAI({ prompt: "Test", requestType: "analyze" })).toMatchObject({ isRateLimited: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not schedule timeout timers when all providers are unconfigured", async () => {
