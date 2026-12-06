@@ -26,6 +26,7 @@ model User {
 
   searchPreferences  SearchPreference[]
   telegramLinks      TelegramLink[]
+  telegramDeliveries TelegramVacancyDelivery[]
   vacancies          Vacancy[]
   passwordResetTokens PasswordResetToken[]
   companyIntels      CompanyIntel[]
@@ -226,6 +227,19 @@ model TelegramLink {
   updatedAt DateTime @updatedAt
 
   @@map("telegram_links")
+}
+
+model TelegramVacancyDelivery {
+  userId      String
+  hhId        String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fingerprint String?
+  reservedAt  DateTime  @default(now())
+  sentAt      DateTime?
+
+  @@id([userId, hhId])
+  @@index([userId, fingerprint, reservedAt], map: "telegram_vacancy_deliveries_repost_idx")
+  @@map("telegram_vacancy_deliveries")
 }
 
 // ============================================================

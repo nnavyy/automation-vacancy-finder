@@ -10,7 +10,7 @@ import { analyzeVacancy } from "@/lib/aiAnalyzer";
 import { calculateRuleScore } from "@/lib/scoring";
 import { getApiUser, getOwnedVacancy } from "@/lib/auth-helpers";
 import { toSearchPrefData } from "@/lib/collectionPipeline";
-import { sendVacancyNotificationToUser } from "@/lib/telegram";
+import { notifyAnalyzedVacancy } from "@/lib/vacancyTelegramDelivery";
 import type { NormalizedVacancy, HHSalary } from "@/types";
 
 function toNormalizedVacancy(
@@ -82,6 +82,7 @@ export async function POST(req: NextRequest) {
     // Fetch user's active search preference (strictly isolated to current user)
     const pref = await prisma.searchPreference.findFirst({
       where: { userId: user.id, isActive: true },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     });
 
     if (!pref) {
@@ -129,41 +130,34 @@ export async function POST(req: NextRequest) {
       update: analysisData,
     });
 
-    const canAdvanceStatus = ["new", "analyzed"].includes(dbVacancy.status);
-    let finalStatus = canAdvanceStatus ? "analyzed" : dbVacancy.status;
-
-    // ── Dispatch Telegram notification if score meets threshold ──
-    const minScoreToNotify = pref.minimumScoreToNotify ?? 75;
-    if (canAdvanceStatus && aiStatus === "completed" && analysis.match_score >= minScoreToNotify) {
-      const link = await prisma.telegramLink.findFirst({
-        where: { userId: user.id, isActive: true },
+    if (dbVacancy.status === "new") {
+      await prisma.vacancy.updateMany({
+        where: { id: vacancyId, userId: user.id, status: "new" },
+        data: { status: "analyzed" },
       });
-      const chatId = link?.telegramChatId;
-      if (chatId) {
-        const sent = await sendVacancyNotificationToUser(
-          vacancy,
-          analysis,
-          vacancyId,
-          chatId,
-          link?.language || (pref as any)?.language || "en"
-        );
-        if (sent) {
-          finalStatus = "notified";
-          await prisma.applicationLog.create({
-            data: {
-              vacancyId,
-              action: "notified",
-              notes: `Score: ${analysis.match_score}/100, Provider: ${provider} (${model}) [Manual Analysis]`,
-            },
-          });
-        }
-      }
     }
 
-    await prisma.vacancy.update({
-      where: { id: vacancyId },
-      data: { status: finalStatus },
-    });
+    const minScoreToNotify = pref.minimumScoreToNotify ?? 75;
+    if (["new", "analyzed"].includes(dbVacancy.status) && aiStatus === "completed" && analysis.match_score >= minScoreToNotify) {
+      const link = await prisma.telegramLink.findFirst({
+        where: { userId: user.id, isActive: true, telegramChatId: { not: null } },
+        orderBy: [{ linkedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
+      });
+      if (link?.telegramChatId) {
+        await notifyAnalyzedVacancy({
+          userId: user.id,
+          profileId: pref.id,
+          vacancyId,
+          vacancy,
+          analysis,
+          chatId: link.telegramChatId,
+          language: link.language || pref.language || "en",
+          notes: `Score: ${analysis.match_score}/100, Provider: ${provider} (${model}) [Manual Analysis]`,
+        }).catch((error: unknown) => {
+          console.warn("[Vacancy Analysis] Telegram delivery could not complete", error instanceof Error ? error.name : "UnknownError");
+        });
+      }
+    }
 
     return NextResponse.json({
       success: true,

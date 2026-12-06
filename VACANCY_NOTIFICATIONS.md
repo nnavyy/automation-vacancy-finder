@@ -47,3 +47,26 @@ npx.cmd tsc --noEmit --incremental false
 npm.cmd run lint
 npm.cmd run build
 ```
+
+## Repeated alerts and sign-in sessions on December 6, 2026
+
+The delivery history showed repeated HH IDs across different days. Six recent alerts also had the same title and employer, with different HH IDs and locations. All six had remote-work signals. Delivery history previously belonged to the vacancy row and could disappear during cleanup.
+
+- The delivery ledger is keyed by account and canonical HH ID. It survives vacancy cleanup. The migration copies existing confirmed automatic and manual deliveries from the application log. Older records whose vacancies and logs were already deleted cannot be reconstructed from that log. [Schema](prisma/schema.prisma) · [Migration](prisma/manual-telegram-vacancy-deliveries.sql).
+- A 14-day repost window groups normalized employer and title. Explicitly remote listings can match across locations. On-site listings keep their location in the match. Grouping affects Telegram delivery while the listings stay available on the dashboard. Apply this policy to scheduled delivery, on-demand analysis, and the manual **Send to Telegram** action. [Delivery](src/lib/vacancyTelegramDelivery.ts).
+- A Telegram rejection releases the reservation for a retry. If the connection drops after the attempt, the reservation stays in place because Telegram may have accepted the message. An acknowledgement records the send and the app's delivery log together.
+- The application JWT and session cookie now use 14 days. Sign-in and renewal of a still-valid session receive that lifetime. [Auth configuration](src/lib/auth.ts) · [Session tests](tests/lib/authSession.test.ts).
+
+Apply the additive migration before deploying the application code. Repeat it after the deployment switches over to capture delivery logs created during the rollout. Use `DATABASE_URL` and `DIRECT_URL` for the intended PostgreSQL environment.
+
+```powershell
+npx.cmd prisma db execute --schema prisma/schema.prisma --file prisma/manual-telegram-vacancy-deliveries.sql
+npm.cmd run db:generate
+$env:NODE_OPTIONS = '--no-experimental-webstorage'
+npm.cmd test -- --maxWorkers=1 --minWorkers=1
+npx.cmd tsc --noEmit --incremental false
+npm.cmd run lint
+npm.cmd run build
+```
+
+The migration ran twice against a disposable UTF-8 PostgreSQL database. A delivery smoke check with a mocked Telegram response verified that the reservation survives deletion of the original vacancy and its logs. It also covered remote reposts across cities, independent on-site listings and separate accounts, explicit rejection and retry, and a dropped response after an attempted send. The full suite passed 203 tests across 36 files, and TypeScript, lint and the local production build passed. The final targeted transport test covers an ambiguous HTTP 503 response and explicit HTTP 429 rejection.

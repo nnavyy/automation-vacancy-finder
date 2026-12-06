@@ -86,9 +86,13 @@ export default function VacancyActions({
 
     try {
       const res = await fetch(ENDPOINT[action](vacancyId), { method: "POST" });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      const data: { error?: string; alreadyDelivered?: boolean } = await res.json().catch(() => ({}));
 
       if (res.ok) {
+        if (action === "telegram" && data.alreadyDelivered === true) {
+          setMsg({ text: "A notification for this vacancy has already been sent.", type: "success" });
+          return;
+        }
         const next = STATUS_AFTER[action];
         if (next) setStatus(next);
         setMsg({ text: SUCCESS_MSG[action], type: "success" });

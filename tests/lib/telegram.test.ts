@@ -5,6 +5,7 @@ import {
   formatSalary,
   buildVacancyNotificationPayload,
   sendMessage,
+  sendVacancyNotificationWithReceipt,
 } from "@/lib/telegram";
 import type { NormalizedVacancy, AIAnalysisResult } from "@/types";
 
@@ -193,5 +194,15 @@ describe("telegram.ts - Multi-Tenant Isolation in sendMessage", () => {
     process.env.TELEGRAM_BOT_TOKEN = "test-bot-token";
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ok: false, description: "Fixture rejection" }));
     expect(await sendMessage("Fixture", undefined, "user-specific-chat-id")).toBe(false);
+  });
+
+  it("treats server failures as unknown and explicit client rejections as retryable", async () => {
+    process.env.TELEGRAM_BOT_TOKEN = "test-bot-token";
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 429 }));
+    const send = () => sendVacancyNotificationWithReceipt({ hhId: "500", title: "Fixture" }, {}, "vacancy-1", "account-chat");
+    expect(await send()).toBe("unknown");
+    expect(await send()).toBe("rejected");
   });
 });

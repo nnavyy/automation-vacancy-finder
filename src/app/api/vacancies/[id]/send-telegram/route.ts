@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/db";
-import { sendVacancyNotificationToUser } from "@/lib/telegram";
-import type { AIAnalysisResult, NormalizedVacancy, HHSalary } from "@/types";
+import { notifyVacancyManually } from "@/lib/vacancyTelegramDelivery";
+import type { AIAnalysisResult, NormalizedVacancy, HHSalary, RedFlag } from "@/types";
 import { buildRuleBasedResult } from "@/lib/aiAnalyzer";
 import { getApiUser, getOwnedVacancy } from "@/lib/auth-helpers";
 
-function toNormalizedVacancy(v: any): NormalizedVacancy {
+function toNormalizedVacancy(v: NonNullable<Awaited<ReturnType<typeof getOwnedVacancy>>>): NormalizedVacancy {
   return {
     hhId: v.hhId,
     title: v.title,
@@ -18,8 +18,8 @@ function toNormalizedVacancy(v: any): NormalizedVacancy {
     experience: v.experience ?? undefined,
     employment: v.employment ?? undefined,
     schedule: v.schedule ?? undefined,
-    workFormat: v.workFormat ?? undefined,
-    snippet: v.snippet ?? undefined,
+    workFormat: (v.workFormat as NormalizedVacancy["workFormat"]) ?? undefined,
+    snippet: (v.snippet as NormalizedVacancy["snippet"]) ?? undefined,
     description: v.description ?? undefined,
     descriptionHash: v.descriptionHash ?? undefined,
     sourceKeyword: v.sourceKeyword ?? undefined,
@@ -27,7 +27,7 @@ function toNormalizedVacancy(v: any): NormalizedVacancy {
 }
 
 export async function POST(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -43,6 +43,7 @@ export async function POST(
       return NextResponse.json({ success: false, error: "Vacancy not found" }, { status: 404 });
     }
 
+    const vacancy = toNormalizedVacancy(dbVacancy);
     const a = dbVacancy.analysis;
     
     let aiAnalysis: AIAnalysisResult;
@@ -54,7 +55,7 @@ export async function POST(
         recommendation: (a.recommendation as "apply" | "maybe" | "skip"),
         match_reasons: (a.matchReasons as string[]) ?? [],
         missing_requirements: (a.missingRequirements as string[]) ?? [],
-        red_flags: (a.redFlags as any[]) ?? [],
+        red_flags: readRedFlags(a.redFlags),
         best_language: (a.bestLanguage as "english" | "russian"),
         cover_letter: a.coverLetter ?? "",
         summary: a.summary ?? "",
@@ -62,8 +63,7 @@ export async function POST(
       };
     } else {
       // Use rule-based fallback if no analysis exists
-      const fallback = buildRuleBasedResult(toNormalizedVacancy(dbVacancy));
-      aiAnalysis = fallback as AIAnalysisResult;
+      aiAnalysis = buildRuleBasedResult(vacancy);
       
       // If we have a cover letter, preserve it
       if (a?.coverLetter) {
@@ -73,7 +73,8 @@ export async function POST(
 
     // Resolve user's linked Telegram chat in multi-user mode
     const link = await prisma.telegramLink.findFirst({
-      where: { userId: user.id, isActive: true },
+      where: { userId: user.id, isActive: true, telegramChatId: { not: null } },
+      orderBy: [{ linkedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
     });
     const chatId = link?.telegramChatId;
     if (!chatId) {
@@ -86,35 +87,22 @@ export async function POST(
       );
     }
 
-    const success = await sendVacancyNotificationToUser(
-      toNormalizedVacancy(dbVacancy),
-      aiAnalysis,
-      id,
+    const outcome = await notifyVacancyManually({
+      userId: user.id,
+      vacancyId: id,
+      vacancy,
+      analysis: aiAnalysis,
       chatId,
-      link?.language || "en"
-    );
+      language: link.language || "en",
+      notes: "Manually sent to Telegram via Dashboard",
+    });
 
-    if (success) {
-      // Mark as notified so we know it was sent
-      if (dbVacancy.status !== "applied_manual" && dbVacancy.status !== "applied_auto") {
-        await prisma.vacancy.update({
-          where: { id },
-          data: { status: "notified" },
-        });
-      }
-
-      await prisma.applicationLog.create({
-        data: {
-          vacancyId: id,
-          action: "sent_to_telegram",
-          notes: "Manually sent to Telegram via Dashboard",
-        },
-      });
-
-      return NextResponse.json({ success: true });
-    } else {
-      return NextResponse.json({ success: false, error: "Telegram API failed to send" }, { status: 500 });
+    if (outcome === "duplicate") return NextResponse.json({ success: true, alreadyDelivered: true });
+    if (outcome === "sent") return NextResponse.json({ success: true });
+    if (outcome === "skipped") {
+      return NextResponse.json({ success: false, error: "Telegram delivery is currently unavailable for this vacancy" }, { status: 409 });
     }
+    return NextResponse.json({ success: false, error: "Telegram API failed to send" }, { status: 500 });
   } catch (err) {
     console.error("[POST /api/vacancies/[id]/send-telegram]", err);
     return NextResponse.json(
@@ -122,4 +110,14 @@ export async function POST(
       { status: 500 }
     );
   }
+}
+
+function readRedFlags(input: unknown): RedFlag[] {
+  if (!Array.isArray(input)) return [];
+  return input.filter((flag: unknown): flag is RedFlag => {
+    if (typeof flag !== "object" || flag === null) return false;
+    return "trigger_text" in flag && typeof flag.trigger_text === "string"
+      && "reason" in flag && typeof flag.reason === "string"
+      && "severity" in flag && (flag.severity === "low" || flag.severity === "medium" || flag.severity === "high");
+  });
 }

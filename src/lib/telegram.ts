@@ -78,11 +78,17 @@ export function formatSalary(salary?: HHSalary, lang: string = "en"): string {
  * @param replyMarkup - Optional inline keyboard or other Telegram reply_markup object
  * @returns true if the message was sent successfully
  */
-export async function sendMessage(
+type TelegramReceipt = "sent" | "rejected" | "unknown";
+
+export async function sendMessage(text: string, replyMarkup?: object, customChatId?: string): Promise<boolean> {
+  return (await sendMessageWithReceipt(text, replyMarkup, customChatId)) === "sent";
+}
+
+async function sendMessageWithReceipt(
   text: string,
   replyMarkup?: object,
   customChatId?: string
-): Promise<boolean> {
+): Promise<TelegramReceipt> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   // Multi-tenant protection: do not leak notifications to deployer's TELEGRAM_CHAT_ID
   // unless explicitly configured for single-user dev environments
@@ -96,7 +102,7 @@ export async function sendMessage(
       "[Telegram] TELEGRAM_BOT_TOKEN and/or recipient chatId are not available. " +
         "Cannot send message."
     );
-    return false;
+    return "rejected";
   }
 
   try {
@@ -143,17 +149,18 @@ export async function sendMessage(
         const retryBody: { ok?: unknown } | null = await retryRes.json().catch(() => null);
         if (retryRes.ok && retryBody?.ok === true) {
           console.log("[Telegram] Retry without HTML succeeded");
-          return true;
+          return "sent";
         }
+        return retryRes.status < 500 && (retryBody?.ok === false || retryRes.status >= 400) ? "rejected" : "unknown";
       }
 
-      return false;
+      return response.status < 500 && (body?.ok === false || response.status >= 400) ? "rejected" : "unknown";
     }
 
-    return true;
+    return "sent";
   } catch (error) {
     console.error("[Telegram] sendMessage failed:", error instanceof Error ? error.name : "UnknownError");
-    return false;
+    return "unknown";
   }
 }
 
@@ -374,6 +381,17 @@ export async function sendVacancyNotificationToUser(
   lang: string = "en",
   scoreSource: "analysis" | "rules" = "analysis",
 ): Promise<boolean> {
+  return (await sendVacancyNotificationWithReceipt(vacancy, analysis, vacancyId, chatId, lang, scoreSource)) === "sent";
+}
+
+export async function sendVacancyNotificationWithReceipt(
+  vacancy: NormalizedVacancy,
+  analysis: AIAnalysisResult | Record<string, unknown>,
+  vacancyId: string,
+  chatId: string,
+  lang = "en",
+  scoreSource: "analysis" | "rules" = "analysis",
+): Promise<TelegramReceipt> {
   const { message, replyMarkup } = buildVacancyNotificationPayload(
     vacancy,
     analysis,
@@ -381,7 +399,7 @@ export async function sendVacancyNotificationToUser(
     lang,
     scoreSource,
   );
-  return sendMessage(message, replyMarkup, chatId);
+  return sendMessageWithReceipt(message, replyMarkup, chatId);
 }
 
 

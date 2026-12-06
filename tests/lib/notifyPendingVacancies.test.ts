@@ -24,7 +24,10 @@ vi.mock("@/lib/pendingAiRetry", () => ({
   PENDING_AI_MAX_AGE_MS: 3 * 24 * 60 * 60 * 1000,
 }));
 vi.mock("@/lib/collectionPipeline", () => ({ toSearchPrefData: (value: unknown) => value }));
-vi.mock("@/lib/vacancyTelegramDelivery", () => ({ notifyAnalyzedVacancy: mock.delivery }));
+vi.mock("@/lib/vacancyTelegramDelivery", () => ({
+  notifyAnalyzedVacancy: mock.delivery,
+  TELEGRAM_DELIVERY_ACTIONS: ["notified", "sent_to_telegram"],
+}));
 
 import { GET } from "@/app/api/cron/notify-pending/route";
 

@@ -16,7 +16,7 @@ import { toSearchPrefData } from "@/lib/collectionPipeline";
 import { buildRuleBasedResult } from "@/lib/aiAnalyzer";
 import { isProfileConfigured, passesBasicFilter } from "@/lib/ruleFilter";
 import { getProfileVacancyTitleKeywords, matchesProfileVacancyTitle } from "@/lib/scoring";
-import { notifyAnalyzedVacancy } from "@/lib/vacancyTelegramDelivery";
+import { notifyAnalyzedVacancy, TELEGRAM_DELIVERY_ACTIONS } from "@/lib/vacancyTelegramDelivery";
 import type { NormalizedVacancy, HHSalary, AIAnalysisResult, RedFlag, SearchPreferenceData } from "@/types";
 
 export const maxDuration = 120;
@@ -116,6 +116,7 @@ async function deliverReadyVacancies(
       userId,
       status: "analyzed",
       createdAt: { gte: cutoff },
+      logs: { none: { action: { in: TELEGRAM_DELIVERY_ACTIONS } } },
       NOT: { hhId: { startsWith: "manual-" } },
       ...(attemptedVacancies.size ? { id: { notIn: [...attemptedVacancies] } } : {}),
       AND: [
