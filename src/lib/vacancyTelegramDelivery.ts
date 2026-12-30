@@ -133,7 +133,7 @@ async function deliverToLinkedChat(input: LinkedDelivery, profileId?: string): P
     await prisma.$transaction([
       prisma.telegramVacancyDelivery.update({ where: { userId_hhId: { userId, hhId } }, data: { sentAt: new Date() } }),
       prisma.vacancy.updateMany({
-        where: { id: vacancyId, userId, status: profileId ? "analyzed" : { notIn: ["applied_manual", "applied_auto", "applied_hh"] } },
+        where: { id: vacancyId, userId, status: profileId ? "analyzed" : { in: ["new", "analyzed"] } },
         data: { status: "notified" },
       }),
       prisma.applicationLog.create({ data: { vacancyId, action: profileId ? "notified" : "sent_to_telegram", notes } }),

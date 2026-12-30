@@ -59,6 +59,14 @@ beforeEach(() => {
 });
 
 describe("automatic Telegram vacancy delivery", () => {
+  it("keeps saved, skipped and applied decisions when a manual send finishes", async () => {
+    expect(await notifyVacancyManually(input)).toBe("sent");
+    expect(mocks.sentStatus).toHaveBeenCalledWith({
+      where: { id: input.vacancyId, userId: input.userId, status: { in: ["new", "analyzed"] } },
+      data: { status: "notified" },
+    });
+  });
+
   it("keeps a failed send available for retry and records only subsequent success", async () => {
     mocks.send.mockResolvedValueOnce("rejected");
     expect(await notifyAnalyzedVacancy(input)).toBe("failed");

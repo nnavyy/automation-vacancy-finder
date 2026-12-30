@@ -1,67 +1,16 @@
-// ============================================================
-// HH Job Copilot — Telegram Bot Webhook (Vercel Serverless)
-// ============================================================
-// POST /api/telegram/webhook  — receives Telegram updates
-// GET  /api/telegram/webhook  — health check + debug info
-// ============================================================
-
 import { NextRequest, NextResponse } from "next/server";
 import prisma, { withRetry } from "@/lib/db";
 import { saveFeedback } from "@/lib/feedbackLearning";
-import { generateCoverLetter } from "@/lib/aiAnalyzer";
-import { escapeHtml, truncateString } from "@/lib/telegram";
+import { buildRuleBasedResult, generateCoverLetter } from "@/lib/aiAnalyzer";
+import { escapeHtml, sendMessage, truncateString } from "@/lib/telegram";
 import { BRAND_NAME } from "@/lib/brand";
 import { safeEqual } from "@/lib/timingSafe";
 import type { NormalizedVacancy, HHSalary } from "@/types";
 
-// ── Direct Telegram API call (no external deps) ──────────────
+import { isWebhookSecretValid, parseTelegramCommand } from "@/lib/telegramCommands";
 
-async function tgSend(
-  chatId: string,
-  text: string,
-  replyMarkup?: object
-): Promise<{ ok: boolean; status: number; body: string }> {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) {
-    console.error("[TG] No TELEGRAM_BOT_TOKEN env var!");
-    return { ok: false, status: 0, body: "TELEGRAM_BOT_TOKEN not set" };
-  }
-
-  const payload: Record<string, unknown> = {
-    chat_id: chatId,
-    text,
-    parse_mode: "HTML",
-    disable_web_page_preview: true,
-  };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const body = await res.text();
-    console.log(`[TG] sendMessage status=${res.status} body=${body.slice(0, 300)}`);
-
-    // If HTML parsing fails, retry without parse_mode
-    if (!res.ok && res.status === 400 && body.includes("can't parse")) {
-      console.log("[TG] Retrying without HTML...");
-      delete payload.parse_mode;
-      const retry = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const retryBody = await retry.text();
-      return { ok: retry.ok, status: retry.status, body: retryBody };
-    }
-
-    return { ok: res.ok, status: res.status, body };
-  } catch (err) {
-    console.error("[TG] fetch error:", err);
-    return { ok: false, status: 0, body: String(err) };
-  }
+async function tgSend(chatId: string, text: string, markup?: object) {
+  return sendMessage(text, markup, chatId);
 }
 
 async function tgAnswerCallback(
@@ -72,8 +21,9 @@ async function tgAnswerCallback(
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) return;
   try {
-    await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+    const response = await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
       method: "POST",
+      signal: AbortSignal.timeout(3000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         callback_query_id: callbackQueryId,
@@ -81,8 +31,9 @@ async function tgAnswerCallback(
         show_alert: showAlert,
       }),
     });
-  } catch (err) {
-    console.error("[TG] answerCallbackQuery error:", err);
+    if (!response.ok) console.warn("[TG] Callback acknowledgment failed", response.status);
+  } catch {
+    console.warn("[TG] Callback acknowledgment unavailable");
   }
 }
 
@@ -96,7 +47,7 @@ async function sendDisconnectedNotice(chatId: string, isRu: boolean): Promise<vo
         `<b>Как подключить бота:</b>\n` +
         `1. Откройте раздел <b>Настройки → Уведомления через Telegram-бота</b> в веб-панели\n` +
         `2. Нажмите <b>Открыть бота</b> или скопируйте ваш <b>Токен синхронизации</b>\n` +
-        `3. Отправьте сюда <code>/link ВАШ_ТОКЕН</code> (или просто вставьте 6-значный токен в чат).`
+        `3. Отправьте сюда <code>/link ВАШ_ТОКЕН</code> (или просто вставьте токен в чат).`
     );
   } else {
     await tgSend(
@@ -107,7 +58,7 @@ async function sendDisconnectedNotice(chatId: string, isRu: boolean): Promise<vo
         `<b>How to connect:</b>\n` +
         `1. Go to <b>Settings → Telegram Bot Notifications</b> in your dashboard\n` +
         `2. Click <b>Connect in Telegram</b> or copy your <b>Profile Sync Token</b>\n` +
-        `3. Send <code>/link YOUR_TOKEN</code> (or simply paste your 6-character token here in chat).`
+        `3. Send <code>/link YOUR_TOKEN</code> (or simply paste your token here in chat).`
     );
   }
 }
@@ -174,665 +125,328 @@ function toNormalizedVacancy(v: {
   };
 }
 
-// ── Action Handlers ───────────────────────────────────────────
-
-async function handleLinkAccount(
-  tokenCandidate: string,
-  chatId: string,
-  username: string
-): Promise<boolean> {
-  const token = tokenCandidate.trim().toUpperCase();
-  if (!token || token.length < 4) {
-    return false;
-  }
-  try {
-    const link = await withRetry(() =>
-      prisma.telegramLink.findFirst({
-        where: { token, isActive: true },
-      })
-    );
-    if (!link) {
-      return false;
-    }
-
-    // Determine user language preference
-    const pref = await withRetry(() =>
-      prisma.searchPreference.findFirst({
-        where: { userId: link.userId, isActive: true },
-        select: { language: true, coverLetterLanguage: true },
-      })
-    );
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const isRu =
-      (pref as any)?.language === "ru" ||
-      pref?.coverLetterLanguage === "Russian" ||
-      link.language === "ru";
-    const userLang = isRu ? "ru" : "en";
-
-    // 1. Release this telegramChatId if it was bound to an older token
-    await withRetry(() =>
-      prisma.telegramLink.updateMany({
-        where: {
-          telegramChatId: chatId,
-          id: { not: link.id },
-        },
-        data: {
-          telegramChatId: null,
-        },
-      })
-    );
-
-    // 2. Deactivate any previous tokens belonging to this user
-    await withRetry(() =>
-      prisma.telegramLink.updateMany({
-        where: {
-          userId: link.userId,
-          id: { not: link.id },
-        },
-        data: {
-          telegramChatId: null,
-          isActive: false,
-        },
-      })
-    );
-
-    // 3. Atomically bind current token to this telegram user
-    await withRetry(() =>
-      prisma.telegramLink.update({
-        where: { id: link.id },
-        data: {
-          telegramChatId: chatId,
-          telegramUsername: username,
-          linkedAt: new Date(),
-          language: userLang,
-          isActive: true,
-        },
-      })
-    );
-
-    if (isRu) {
-      await tgSend(
-        chatId,
-        `<b>[Успешно подключено]</b>\n\n` +
-          `Ваш Telegram-аккаунт успешно привязан к панели управления <b>${BRAND_NAME}</b>.\n` +
-          `Все кнопки действий и команды меню теперь разблокированы.\n\n` +
-          `<b>Доступные команды:</b>\n` +
-          `/profiles — Выбрать поисковый профиль\n` +
-          `/saved — Сохранённые вакансии\n` +
-          `/applied — Отправленные отклики\n` +
-          `/lang &lt;ru|en&gt; — Переключить язык\n` +
-          `/help — Справка по командам`
-      );
-    } else {
-      await tgSend(
-        chatId,
-        `<b>[Successfully Connected]</b>\n\n` +
-          `Your Telegram account is now linked to the <b>${BRAND_NAME}</b> dashboard.\n` +
-          `All inline action buttons and menu commands are now unlocked!\n\n` +
-          `<b>Available commands:</b>\n` +
-          `/profiles — Switch active search profile\n` +
-          `/saved — View saved vacancies\n` +
-          `/applied — View applied vacancies\n` +
-          `/lang &lt;ru|en&gt; — Switch bot language\n` +
-          `/help — Show all commands`
-      );
-    }
-    return true;
-  } catch (err) {
-    console.error("[Webhook] handleLinkAccount DB error:", err);
-    await tgSend(chatId, "[Error] Failed to link account. Please try again.");
-    return true;
-  }
+function help(isRu: boolean) {
+  return isRu
+    ? `<b>Команды бота ${BRAND_NAME}</b>\n\n` +
+      "/start — Статус подключения\n/saved — Сохранённые вакансии\n/applied — Отправленные отклики\n" +
+      "/profiles — Выбрать поисковый профиль\n/lang ru или /lang en — Сменить язык\n" +
+      "/link ТОКЕН — Подключить аккаунт\n/disconnect — Отключить бота\n/help — Справка"
+    : `<b>Commands for ${BRAND_NAME}</b>\n\n` +
+      "/start — Connection status\n/saved — Saved vacancies\n/applied — Applied vacancies\n" +
+      "/profiles — Switch search profile\n/lang en or /lang ru — Switch language\n" +
+      "/link TOKEN — Connect your account\n/disconnect — Disconnect your account\n/help — Show commands";
 }
 
-async function handleApprove(vacancyId: string, userId: string, lang: string = "en"): Promise<string> {
-  const isRu = lang === "ru";
-  const v = await withRetry(() => prisma.vacancy.findFirst({ where: { id: vacancyId, userId } }));
-  if (!v) return isRu ? "[Ошибка] Вакансия не найдена или доступ ограничен." : "[Error] Vacancy not found or access denied.";
-  await saveFeedback(vacancyId, "apply");
-  if (isRu) {
-    return `<b>[Отклик зарегистрирован]</b>\n\n<b>Вакансия:</b> ${escapeHtml(v.title)}\n<b>Компания:</b> ${escapeHtml(v.company ?? "Не указана")}\n\nУдачи на собеседовании!`;
-  }
-  return `<b>[Marked as Applied]</b>\n\n<b>Role:</b> ${escapeHtml(v.title)}\n<b>Company:</b> ${escapeHtml(v.company ?? "N/A")}\n\nGood luck!`;
+async function handleLinkAccount(token: string, chatId: string, username: string) {
+  const link = await withRetry(() => prisma.telegramLink.findFirst({
+    where: { token: token.trim().toUpperCase(), isActive: true },
+  }));
+  if (!link) return false;
+
+  const pref = await withRetry(() => prisma.searchPreference.findFirst({
+    where: { userId: link.userId, isActive: true },
+    select: { language: true },
+  }));
+  const language = pref?.language ?? link.language;
+  await prisma.$transaction([
+    // Release the unique chat ID before binding it to the selected account.
+    prisma.telegramLink.updateMany({
+      where: { telegramChatId: chatId, id: { not: link.id } },
+      data: { telegramChatId: null, linkedAt: null, telegramUsername: null },
+    }),
+    prisma.telegramLink.updateMany({
+      where: { userId: link.userId, id: { not: link.id } },
+      data: { telegramChatId: null, isActive: false },
+    }),
+    prisma.telegramLink.update({
+      where: { id: link.id, isActive: true },
+      data: { telegramChatId: chatId, telegramUsername: username, linkedAt: new Date(), language },
+    }),
+  ]);
+  const isRu = language === "ru";
+  const title = isRu ? "Успешно подключено" : "Successfully Connected";
+  await tgSend(chatId, `<b>${title}</b>\n\n${help(isRu)}`);
+  return true;
 }
 
-async function handleSkip(vacancyId: string, userId: string, lang: string = "en"): Promise<string> {
-  const isRu = lang === "ru";
-  const v = await withRetry(() => prisma.vacancy.findFirst({ where: { id: vacancyId, userId } }));
-  if (!v) return isRu ? "[Ошибка] Вакансия не найдена или доступ ограничен." : "[Error] Vacancy not found or access denied.";
-  await saveFeedback(vacancyId, "skip");
-  if (isRu) {
-    return `<b>[Вакансия пропущена]</b>\n\n<b>Вакансия:</b> ${escapeHtml(v.title)}\n<b>Компания:</b> ${escapeHtml(v.company ?? "Не указана")}\n\nОбратная связь учтена в обучении модели.`;
+const listSize = 10;
+
+async function sendVacancies(chatId: string, userId: string, list: "saved" | "applied", page: number, isRu: boolean): Promise<boolean> {
+  const saved = list === "saved";
+  const vacancies = await withRetry(() => prisma.vacancy.findMany({
+    where: { userId, status: saved ? "saved" : { in: ["applied_manual", "applied_hh", "applied_auto"] } },
+    select: { title: true, company: true, url: true, hhId: true, analysis: { select: { matchScore: true } } },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    skip: page * listSize,
+    take: listSize + 1,
+  }));
+
+  if (!vacancies.length) {
+    if (page > 0) return sendVacancies(chatId, userId, list, 0, isRu);
+    const empty = saved
+      ? (isRu ? "У вас пока нет сохранённых вакансий." : "No saved vacancies yet.")
+      : (isRu ? "У вас пока нет вакансий с откликами." : "No applied vacancies yet.");
+    return tgSend(chatId, empty);
   }
-  return `<b>[Vacancy Skipped]</b>\n\n<b>Role:</b> ${escapeHtml(v.title)}\n<b>Company:</b> ${escapeHtml(v.company ?? "N/A")}\n\nFeedback saved.`;
+
+  const title = saved ? (isRu ? "Сохранённые вакансии" : "Saved") : (isRu ? "Отправленные отклики" : "Applied");
+  const lines = vacancies.slice(0, listSize).map((v, i) => {
+    const role = escapeHtml(truncateString(v.title, 120));
+    const company = escapeHtml(truncateString(v.company || "—", 80));
+    const url = v.url && /^https?:\/\/[^\s]+$/i.test(v.url) && v.url.length <= 1024
+      ? v.url : (/^\d+$/.test(v.hhId) ? `https://hh.ru/vacancy/${v.hhId}` : "");
+    const name = url ? `<a href="${escapeHtml(url).replace(/"/g, "&quot;")}">${role}</a>` : `<b>${role}</b>`;
+    return `${page * listSize + i + 1}. ${name}\n   ${company} • ${isRu ? "Оценка" : "Score"}: ${v.analysis?.matchScore ?? "—"}`;
+  });
+  const nav = [];
+  if (page > 0) nav.push({ text: isRu ? "Назад" : "Previous", callback_data: `${list}:${page - 1}` });
+  if (vacancies.length > listSize) nav.push({ text: isRu ? "Далее" : "Next", callback_data: `${list}:${page + 1}` });
+  return tgSend(chatId, `<b>[${title}]</b>\n\n${lines.join("\n\n")}`, nav.length ? { inline_keyboard: [nav] } : undefined);
 }
 
-async function handleSave(vacancyId: string, userId: string, lang: string = "en"): Promise<string> {
-  const isRu = lang === "ru";
-  const v = await withRetry(() => prisma.vacancy.findFirst({ where: { id: vacancyId, userId } }));
-  if (!v) return isRu ? "[Ошибка] Вакансия не найдена или доступ ограничен." : "[Error] Vacancy not found or access denied.";
-  await saveFeedback(vacancyId, "save");
-  if (isRu) {
-    return `<b>[Сохранено в избранное]</b>\n\n<b>Вакансия:</b> ${escapeHtml(v.title)}\n<b>Компания:</b> ${escapeHtml(v.company ?? "Не указана")}`;
-  }
-  return `<b>[Saved for Later]</b>\n\n<b>Role:</b> ${escapeHtml(v.title)}\n<b>Company:</b> ${escapeHtml(v.company ?? "N/A")}`;
+const actionDetails = {
+  approve: { feedback: "apply", status: "applied_manual", en: "Marked as Applied", ru: "Отклик зарегистрирован" },
+  skip: { feedback: "skip", status: "skipped", en: "Vacancy Skipped", ru: "Вакансия пропущена" },
+  save: { feedback: "save", status: "saved", en: "Saved for Later", ru: "Сохранено в избранное" },
+} as const;
+
+function findLetterVacancy(id: string, userId: string) {
+  return withRetry(() => prisma.vacancy.findFirst({ where: { id, userId }, include: { analysis: true } }));
 }
 
-async function handleEdit(vacancyId: string, userId: string, lang: string = "en"): Promise<string> {
-  const isRu = lang === "ru";
-  const dbVac = await withRetry(() =>
-    prisma.vacancy.findFirst({ where: { id: vacancyId, userId }, include: { analysis: true } })
-  );
-  if (!dbVac) return isRu ? "[Ошибка] Вакансия не найдена или доступ ограничен." : "[Error] Vacancy not found or access denied.";
-  if (!dbVac.analysis) {
-    return isRu ? "[Ошибка] Сначала нужно проанализировать вакансию." : "[Error] Analyze this vacancy first.";
-  }
-  const pref = await withRetry(() =>
-    prisma.searchPreference.findFirst({ where: { userId, isActive: true } })
-  );
-  if (!pref) {
-    return isRu ? "[Ошибка] Нет активного профиля поиска." : "[Error] No active search profile.";
-  }
+type LetterVacancy = NonNullable<Awaited<ReturnType<typeof findLetterVacancy>>>;
 
-  const coverLetter = await generateCoverLetter(
-    toNormalizedVacancy(dbVac),
-    {
-      best_language: (dbVac.analysis.bestLanguage as "english" | "russian" | undefined) ?? undefined,
-      match_reasons: (dbVac.analysis.matchReasons as string[]) ?? [],
+async function saveLetter(vacancy: LetterVacancy, coverLetter: string, action: "manual_letter" | "regenerate_letter") {
+  // Manually sent vacancies can have a rule-based preview without a stored analysis.
+  const fallback = !vacancy.analysis && buildRuleBasedResult(toNormalizedVacancy(vacancy));
+  await prisma.vacancy.update({
+    where: { id: vacancy.id, userId: vacancy.userId },
+    data: {
+      analysis: fallback ? {
+        upsert: {
+          create: {
+            matchScore: fallback.match_score, bestLanguage: fallback.best_language, recommendation: fallback.recommendation,
+            aiStatus: "rule_based_only", summary: "Generated on demand", coverLetter,
+          },
+          update: { coverLetter },
+        },
+      } : { update: { coverLetter } },
+      logs: { create: { action, notes: "Updated from Telegram" } },
     },
-    pref
-  );
-
-  await withRetry(() =>
-    prisma.vacancyAnalysis.update({ where: { vacancyId }, data: { coverLetter } })
-  );
-  await withRetry(() =>
-    prisma.applicationLog.create({
-      data: { vacancyId, action: "regenerate_letter", notes: "Regenerated from Telegram" },
-    })
-  );
-
-  const shown = escapeHtml(truncateString(coverLetter, 3500));
-  const title = escapeHtml(dbVac.title);
-  if (isRu) {
-    return `<b>[Новое сопроводительное письмо] "${title}"</b>\n\n<i>${shown}</i>`;
-  }
-  return `<b>[New Cover Letter] "${title}"</b>\n\n<i>${shown}</i>`;
-}
-
-// ── GET: Health check ─────────────────────────────────────────
-
-export async function GET() {
-  const hasToken = !!process.env.TELEGRAM_BOT_TOKEN;
-  const hasChatId = !!process.env.TELEGRAM_CHAT_ID;
-  return NextResponse.json({
-    ok: true,
-    webhook: "active",
-    hasToken,
-    hasChatId,
-    timestamp: new Date().toISOString(),
   });
 }
 
-// ── POST: Handle Telegram updates ─────────────────────────────
+function notFound(isRu: boolean) {
+  return isRu ? "Вакансия не найдена или доступ ограничен." : "Vacancy not found or access denied.";
+}
+
+type Message = NonNullable<TelegramUpdate["message"]>;
+type Callback = NonNullable<TelegramUpdate["callback_query"]>;
+
+function findLink(chatId: string) {
+  return withRetry(() => prisma.telegramLink.findFirst({
+    where: { telegramChatId: chatId, isActive: true },
+    select: { userId: true, id: true, language: true, telegramUsername: true },
+  }));
+}
+
+async function handleMessage(message: Message, chatId: string) {
+  const text = message.text?.trim();
+  if (!text) return;
+  const command = parseTelegramCommand(text);
+  if (!command && text.startsWith("/")) return;
+  const linked = await findLink(chatId);
+  const isRu = linked ? linked.language === "ru" : message.from?.language_code?.toLowerCase().startsWith("ru") ?? false;
+  const username = message.from?.username ?? "unknown";
+  const replyText = message.reply_to_message?.text || "";
+  const manual = /(?:edit cover letter for Vacancy ID:|изменить сопроводительное письмо для ID:)\n([\w-]+)$/.exec(replyText);
+
+  // Dashboard tokens are 24 random bytes encoded as 48 hex characters. Keep older tokens usable.
+  const directToken = !manual && /^(?:[a-zA-Z0-9]{4,32}|[a-fA-F0-9]{48})$/.test(text);
+  if (command?.name === "link" || (command?.name === "start" && command.args) || directToken) {
+    const token = command?.args || (directToken ? text : "");
+    if (!token) return sendDisconnectedNotice(chatId, isRu);
+    if (await handleLinkAccount(token, chatId, username)) return;
+    if (command || text.length === 48) {
+      return tgSend(chatId, isRu
+        ? "Токен не найден. Скопируйте актуальный токен в разделе Настройки → Telegram."
+        : "Token not found. Copy your current token from Settings → Telegram.");
+    }
+  }
+  if (!linked) return sendDisconnectedNotice(chatId, isRu);
+  const { userId } = linked;
+
+  if (manual && !command) {
+    const vacancy = await findLetterVacancy(manual[1], userId);
+    if (!vacancy) return tgSend(chatId, notFound(isRu));
+    await saveLetter(vacancy, text, "manual_letter");
+    const title = escapeHtml(truncateString(vacancy.title, 160));
+    return tgSend(chatId, isRu
+      ? `<b>[Сопроводительное письмо сохранено]</b>\n${title}`
+      : `<b>[Cover Letter Saved]</b>\n${title}`);
+  }
+
+  switch (command?.name) {
+    case "start": {
+      const name = escapeHtml(linked.telegramUsername || username);
+      const greeting = isRu ? `Добро пожаловать в ${BRAND_NAME}! Подключён (@${name})`
+        : `Welcome to ${BRAND_NAME}! Connected (@${name})`;
+      return tgSend(chatId, `${greeting}\n\n${help(isRu)}`);
+    }
+    case "disconnect":
+    case "unlink":
+      await prisma.telegramLink.update({
+        where: { id: linked.id, telegramChatId: chatId },
+        data: { telegramChatId: null, telegramUsername: null, linkedAt: null },
+      });
+      return sendDisconnectedNotice(chatId, isRu);
+    case "lang": {
+      const language = command.args.toLowerCase();
+      if (language !== "ru" && language !== "en") {
+        return tgSend(chatId, isRu ? "Используйте /lang ru или /lang en" : "Use /lang en or /lang ru");
+      }
+      await prisma.$transaction([
+        prisma.telegramLink.update({ where: { id: linked.id, telegramChatId: chatId }, data: { language } }),
+        prisma.searchPreference.updateMany({ where: { userId, isActive: true }, data: { language } }),
+      ]);
+      return tgSend(chatId, language === "ru" ? "Язык бота изменён на русский." : "Bot language set to English.");
+    }
+    case "profiles": {
+      const profiles = await withRetry(() => prisma.searchPreference.findMany({
+        where: { userId }, select: { id: true, name: true, isActive: true },
+      }));
+      if (!profiles.length) {
+        return tgSend(chatId, isRu ? "Создайте профиль в веб-панели управления." : "Create a search profile in the dashboard first.");
+      }
+      const keyboard = profiles.map(p => [{
+        text: `${p.isActive ? (isRu ? "[Активен] " : "[Active] ") : ""}${p.name}`,
+        callback_data: `profile:${p.id}`,
+      }]);
+      return tgSend(chatId, isRu ? "Выберите активный профиль поиска:" : "Select your active profile:", { inline_keyboard: keyboard });
+    }
+    case "saved":
+    case "applied":
+      return sendVacancies(chatId, userId, command.name, 0, isRu);
+    default:
+      return tgSend(chatId, help(isRu));
+  }
+}
+
+async function handleCallback(cb: Callback, chatId: string, answer: (text?: string, alert?: boolean) => Promise<void>) {
+  const linked = await findLink(chatId);
+  const isRu = linked ? linked.language === "ru" : cb.from.language_code?.toLowerCase().startsWith("ru") ?? false;
+  if (!linked) {
+    await answer(isRu ? "Сначала подключите аккаунт через /link." : "Connect your account first via /link.", true);
+    return sendDisconnectedNotice(chatId, isRu);
+  }
+  const { userId } = linked;
+  const parsed = /^(\w+):([\w-]+)$/.exec(cb.data ?? "");
+  if (!parsed) return answer(isRu ? "Неверная команда" : "Invalid action", true);
+  const [, action, targetId] = parsed;
+
+  switch (action) {
+    case "saved":
+    case "applied": {
+      if (!/^\d{1,7}$/.test(targetId)) return answer("Invalid page", true);
+      await answer();
+      return sendVacancies(chatId, userId, action, Number(targetId), isRu);
+    }
+    case "approve":
+    case "skip":
+    case "save": {
+      const vacancy = await withRetry(() => prisma.vacancy.findFirst({
+        where: { id: targetId, userId }, select: { title: true, company: true, status: true },
+      }));
+      if (!vacancy) return answer(notFound(isRu), true);
+      const detail = actionDetails[action];
+      if (vacancy.status !== detail.status) {
+        await saveFeedback(targetId, detail.feedback);
+      }
+      const title = isRu ? detail.ru : detail.en;
+      await answer(title);
+      const role = escapeHtml(truncateString(vacancy.title, 160));
+      const company = escapeHtml(truncateString(vacancy.company ?? "—", 100));
+      return tgSend(chatId, `<b>[${title}]</b>\n\n${role}\n${company}`);
+    }
+    case "profile": {
+      const pref = await withRetry(() => prisma.searchPreference.findFirst({
+        where: { id: targetId, userId }, select: { name: true },
+      }));
+      if (!pref) return answer(isRu ? "Профиль не найден" : "Profile not found", true);
+      await prisma.$transaction([
+        prisma.searchPreference.updateMany({ where: { userId, isActive: true }, data: { isActive: false } }),
+        prisma.searchPreference.update({ where: { id: targetId, userId }, data: { isActive: true } }),
+      ]);
+      await answer(isRu ? "Профиль обновлён" : "Profile updated");
+      return tgSend(chatId, `${isRu ? "[Активен] Профиль" : "[Active] Profile"}: ${escapeHtml(pref.name)}`);
+    }
+    case "edit_man":
+    case "edit": {
+      const vacancy = await findLetterVacancy(targetId, userId);
+      if (!vacancy) return answer(notFound(isRu), true);
+      if (action === "edit_man") {
+        await answer(isRu ? "Введите текст письма" : "Please type your cover letter");
+        return tgSend(chatId, isRu
+          ? `Ответьте на это сообщение, чтобы вручную изменить сопроводительное письмо для ID:\n${targetId}`
+          : `Reply to this message to manually edit cover letter for Vacancy ID:\n${targetId}`,
+          { force_reply: true });
+      }
+      await answer(isRu ? "Генерация нового письма..." : "Regenerating...");
+      const pref = await withRetry(() => prisma.searchPreference.findFirst({ where: { userId, isActive: true } }));
+      if (!pref) return tgSend(chatId, isRu ? "Нет активного профиля поиска." : "No active search profile.");
+      const analysis = vacancy.analysis;
+      const coverLetter = await generateCoverLetter(toNormalizedVacancy(vacancy), {
+        best_language: analysis?.bestLanguage as "english" | "russian" | undefined,
+        match_reasons: Array.isArray(analysis?.matchReasons) ? analysis.matchReasons.map(String) : [],
+      }, pref);
+      if (!coverLetter.trim()) throw new Error("Empty cover letter");
+      await saveLetter(vacancy, coverLetter, "regenerate_letter");
+      const title = escapeHtml(truncateString(vacancy.title, 160));
+      const label = isRu ? "Новое сопроводительное письмо" : "New Cover Letter";
+      return tgSend(chatId, `<b>[${label}] ${title}</b>\n\n<i>${escapeHtml(truncateString(coverLetter, 3500))}</i>`);
+    }
+    default:
+      return answer(isRu ? "Неизвестное действие" : "Unknown action", true);
+  }
+}
+
+export async function GET() {
+  const configured = !!process.env.TELEGRAM_BOT_TOKEN && isWebhookSecretValid(process.env.TELEGRAM_WEBHOOK_SECRET);
+  return NextResponse.json({ ok: configured, webhook: configured ? "configured" : "unconfigured" },
+    { status: configured ? 200 : 503 });
+}
 
 export async function POST(req: NextRequest) {
-  console.log("[Webhook] ── Incoming POST ──");
-
-  // Fail closed: a missing header must never bypass Telegram authentication.
-  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
-  const secretHeader = req.headers.get("x-telegram-bot-api-secret-token") || "";
-  if (!webhookSecret || !secretHeader || !safeEqual(secretHeader, webhookSecret)) {
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
+  const header = req.headers.get("x-telegram-bot-api-secret-token") || "";
+  if (!isWebhookSecretValid(secret) || !safeEqual(header, secret)) {
     console.warn("[Webhook] Invalid secret token header");
     return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
   }
+  if (!process.env.TELEGRAM_BOT_TOKEN) return NextResponse.json({ ok: false }, { status: 503 });
 
+  const update: TelegramUpdate | null = await req.json().catch(() => null);
+  const cb = update?.callback_query;
+  const message = update?.message;
+  const chatId = (cb?.message?.chat?.id ?? cb?.from?.id ?? message?.chat?.id)?.toString();
+  if (!chatId) return NextResponse.json({ ok: true });
+
+  let answered = false;
+  const answer = async (text?: string, alert = false) => {
+    if (!cb || answered) return;
+    answered = true;
+    await tgAnswerCallback(cb.id, text, alert);
+  };
   try {
-    const body = await req.text();
-    let update: TelegramUpdate;
-    try {
-      update = JSON.parse(body);
-    } catch {
-      console.error("[Webhook] Invalid JSON body");
-      return NextResponse.json({ ok: true });
-    }
-
-    // ═══════════════════════════════════════════════════════════
-    // TEXT MESSAGES & MENU COMMANDS
-    // ═══════════════════════════════════════════════════════════
-    if (update.message?.text) {
-      const text = update.message.text.trim();
-      const chatId = update.message.chat.id.toString();
-      const username = update.message.from?.username ?? "unknown";
-
-      // Detect user link & active language
-      const linked = await withRetry(() =>
-        prisma.telegramLink.findFirst({
-          where: { telegramChatId: chatId, isActive: true },
-        })
-      );
-
-      const lang: string =
-        linked?.language === "ru"
-          ? "ru"
-          : update.message.from?.language_code?.toLowerCase().startsWith("ru")
-          ? "ru"
-          : "en";
-      const isRu = lang === "ru";
-
-      console.log(`[Webhook] Text: "${text}" chatId: ${chatId} user: ${username} linked: ${Boolean(linked)}`);
-
-      // ── 1. Always allow connection commands (/start <TOKEN>, /link <TOKEN>, or raw token) ──
-      if (text.startsWith("/start")) {
-        const parts = text.split(/\s+/);
-        if (parts.length > 1 && parts[1]) {
-          const linkedSuccess = await handleLinkAccount(parts[1], chatId, username);
-          if (linkedSuccess) return NextResponse.json({ ok: true });
-          await tgSend(
-            chatId,
-            isRu
-              ? "<b>[Ошибка подключения]</b> Токен не найден или устарел. Сгенерируйте или скопируйте актуальный токен в <b>Настройках</b> веб-панели."
-              : "<b>[Connection Failed]</b> Token not found or expired. Please copy your active token from <b>Settings → Telegram Bot Notifications</b>."
-          );
-          return NextResponse.json({ ok: true });
-        }
-
-        if (!linked) {
-          await sendDisconnectedNotice(chatId, isRu);
-          return NextResponse.json({ ok: true });
-        }
-
-        // Connected user /start greeting
-        if (isRu) {
-          await tgSend(
-            chatId,
-            `<b>Добро пожаловать в ${BRAND_NAME}!</b>\n\n` +
-              `Статус бота: <b>Подключён (@${escapeHtml(linked.telegramUsername || username)})</b>\n` +
-              `Вы будете получать мгновенные уведомления о найденных вакансиях прямо сюда.\n\n` +
-              `<b>Команды меню:</b>\n` +
-              `/profiles — Выбрать активный поисковый профиль\n` +
-              `/saved — Просмотреть сохранённые вакансии\n` +
-              `/applied — Просмотреть отправленные отклики\n` +
-              `/lang &lt;ru|en&gt; — Переключить язык бота\n` +
-              `/disconnect — Отключить бота от аккаунта\n` +
-              `/help — Показать список команд`
-          );
-        } else {
-          await tgSend(
-            chatId,
-            `<b>Welcome to ${BRAND_NAME}!</b>\n\n` +
-              `Bot Status: <b>Connected (@${escapeHtml(linked.telegramUsername || username)})</b>\n` +
-              `You will receive real-time vacancy alerts with instant Action buttons here.\n\n` +
-              `<b>Menu Commands:</b>\n` +
-              `/profiles — Switch active search profile\n` +
-              `/saved — View saved vacancies\n` +
-              `/applied — View applied vacancies\n` +
-              `/lang &lt;ru|en&gt; — Switch bot language\n` +
-              `/disconnect — Disconnect bot from account\n` +
-              `/help — Show all commands`
-          );
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      if (text.startsWith("/link")) {
-        const token = text.replace(/^\/link\s*/i, "").trim();
-        if (!token) {
-          await sendDisconnectedNotice(chatId, isRu);
-          return NextResponse.json({ ok: true });
-        }
-        const linkedSuccess = await handleLinkAccount(token, chatId, username);
-        if (!linkedSuccess) {
-          await tgSend(
-            chatId,
-            isRu
-              ? "<b>[Ошибка]</b> Токен не найден или устарел.\nОткройте <b>Настройки → Telegram</b> в веб-панели и скопируйте актуальный токен."
-              : "<b>[Error]</b> Token not found or expired.\nOpen <b>Settings → Telegram Bot Notifications</b> in your dashboard and copy your active token."
-          );
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      // Direct Token Submission (e.g. user pastes 6-char hex token directly)
-      if (/^[a-zA-Z0-9]{4,32}$/.test(text) && !text.startsWith("/")) {
-        const linkedSuccess = await handleLinkAccount(text, chatId, username);
-        if (linkedSuccess) {
-          return NextResponse.json({ ok: true });
-        }
-      }
-
-      // ── 2. STRICT DISCONNECTED GUARD: Block all menus, replies & chat when not connected ──
-      if (!linked) {
-        await sendDisconnectedNotice(chatId, isRu);
-        return NextResponse.json({ ok: true });
-      }
-
-      // ── 3. Connected-only commands & actions ──────────────────
-      if (text === "/disconnect" || text === "/unlink") {
-        await withRetry(() =>
-          prisma.telegramLink.update({
-            where: { id: linked.id },
-            data: { telegramChatId: null },
-          })
-        );
-        await sendDisconnectedNotice(chatId, isRu);
-        return NextResponse.json({ ok: true });
-      }
-
-      // Handle Manual Cover Letter Reply
-      if (update.message.reply_to_message) {
-        const rText = update.message.reply_to_message.text || "";
-        if (
-          rText.includes("edit cover letter for Vacancy ID:\n") ||
-          rText.includes("изменить сопроводительное письмо для ID:\n")
-        ) {
-          const vacancyId = rText.split("\n").pop()?.trim();
-          if (vacancyId) {
-            try {
-              const dbVac = await withRetry(() =>
-                prisma.vacancy.findFirst({
-                  where: { id: vacancyId, userId: linked.userId },
-                  include: { analysis: true },
-                })
-              );
-              if (dbVac && dbVac.analysis) {
-                await withRetry(() =>
-                  prisma.vacancyAnalysis.update({
-                    where: { vacancyId },
-                    data: { coverLetter: text },
-                  })
-                );
-                await tgSend(
-                  chatId,
-                  isRu
-                    ? `<b>[Сопроводительное письмо сохранено]</b>\nВаш отредактированный текст для «${escapeHtml(dbVac.title)}» успешно сохранён.`
-                    : `<b>[Cover Letter Saved]</b>\nYour manual edit for "${escapeHtml(dbVac.title)}" has been saved successfully.`
-                );
-                return NextResponse.json({ ok: true });
-              }
-            } catch (err) {
-              console.error("[Webhook] Manual edit error:", err);
-            }
-          }
-        }
-      }
-
-      // /lang <ru|en>
-      if (text.startsWith("/lang")) {
-        const parts = text.split(/\s+/);
-        const targetLang = parts[1]?.toLowerCase();
-        if (targetLang === "ru" || targetLang === "en") {
-          await withRetry(() =>
-            prisma.telegramLink.update({
-              where: { id: linked.id },
-              data: { language: targetLang },
-            })
-          );
-          await withRetry(() =>
-            prisma.searchPreference.updateMany({
-              where: { userId: linked.userId, isActive: true },
-              data: { language: targetLang },
-            })
-          );
-          if (targetLang === "ru") {
-            await tgSend(chatId, "<b>[Язык обновлён]</b> Язык бота успешно установлен на русский.");
-          } else {
-            await tgSend(chatId, "<b>[Language Updated]</b> Bot language successfully set to English.");
-          }
-        } else {
-          await tgSend(
-            chatId,
-            isRu
-              ? "Использование: <code>/lang ru</code> или <code>/lang en</code>"
-              : "Usage: <code>/lang ru</code> or <code>/lang en</code>"
-          );
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      // /profiles
-      if (text === "/profiles") {
-        try {
-          const profiles = await withRetry(() =>
-            prisma.searchPreference.findMany({
-              where: { userId: linked.userId },
-              select: { id: true, name: true, isActive: true },
-            })
-          );
-          if (profiles.length === 0) {
-            await tgSend(
-              chatId,
-              isRu
-                ? "Профили поиска не найдены. Создайте профиль в веб-панели управления."
-                : "No profiles found. Create one in the dashboard first."
-            );
-          } else {
-            const kb = profiles.map((p) => [
-              {
-                text: `${p.isActive ? (isRu ? "[Активен] " : "[Active] ") : ""}${p.name}`,
-                callback_data: `profile:${p.id}`,
-              },
-            ]);
-            await tgSend(
-              chatId,
-              isRu ? "Выберите активный профиль поиска:" : "Select your active profile:",
-              { inline_keyboard: kb }
-            );
-          }
-        } catch (err) {
-          console.error("[Webhook] /profiles error:", err);
-          await tgSend(chatId, isRu ? "[Ошибка] Ошибка загрузки профилей." : "[Error] Error loading profiles.");
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      // /saved
-      if (text === "/saved") {
-        try {
-          const saved = await withRetry(() =>
-            prisma.vacancy.findMany({
-              where: { userId: linked.userId, status: "saved" },
-              orderBy: { updatedAt: "desc" },
-              take: 10,
-              include: { analysis: { select: { matchScore: true, recommendation: true } } },
-            })
-          );
-          if (saved.length === 0) {
-            await tgSend(chatId, isRu ? "У вас пока нет сохранённых вакансий." : "No saved vacancies yet.");
-          } else {
-            const lines = saved.map((v, i) => {
-              const score = v.analysis?.matchScore ?? "—";
-              const url = v.url && v.url.startsWith("http") ? v.url : `https://hh.ru/vacancy/${v.hhId.replace(/\D/g, "")}`;
-              return `${i + 1}. <b>${escapeHtml(v.title)}</b>\n   ${escapeHtml(v.company ?? "—")} • ${isRu ? "Оценка" : "Score"}: ${score}\n   ${url}`;
-            });
-            await tgSend(chatId, `<b>[${isRu ? "Сохранённые вакансии" : "Saved"}]</b> (${saved.length})\n\n${lines.join("\n\n")}`);
-          }
-        } catch (err) {
-          console.error("[Webhook] /saved error:", err);
-          await tgSend(chatId, isRu ? "[Ошибка] Ошибка загрузки сохранённых вакансий." : "[Error] Error loading saved vacancies.");
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      // /applied
-      if (text === "/applied") {
-        try {
-          const applied = await withRetry(() =>
-            prisma.vacancy.findMany({
-              where: { userId: linked.userId, status: { in: ["applied_manual", "applied_hh", "applied_auto"] } },
-              orderBy: { updatedAt: "desc" },
-              take: 10,
-              include: { analysis: { select: { matchScore: true } } },
-            })
-          );
-          if (applied.length === 0) {
-            await tgSend(chatId, isRu ? "У вас пока нет вакансий с откликами." : "No applied vacancies yet.");
-          } else {
-            const lines = applied.map((v, i) => {
-              const score = v.analysis?.matchScore ?? "—";
-              const url = v.url && v.url.startsWith("http") ? v.url : `https://hh.ru/vacancy/${v.hhId.replace(/\D/g, "")}`;
-              return `${i + 1}. <b>${escapeHtml(v.title)}</b>\n   ${escapeHtml(v.company ?? "—")} • ${isRu ? "Оценка" : "Score"}: ${score}\n   ${url}`;
-            });
-            await tgSend(chatId, `<b>[${isRu ? "Отправленные отклики" : "Applied"}]</b> (${applied.length})\n\n${lines.join("\n\n")}`);
-          }
-        } catch (err) {
-          console.error("[Webhook] /applied error:", err);
-          await tgSend(chatId, isRu ? "[Ошибка] Ошибка загрузки откликов." : "[Error] Error loading applied vacancies.");
-        }
-        return NextResponse.json({ ok: true });
-      }
-
-      // /help or any other command/text while connected
-      if (isRu) {
-        await tgSend(
-          chatId,
-          `<b>Команды бота ${BRAND_NAME}:</b>\n\n` +
-            `/start — Статус подключения\n` +
-            `/profiles — Выбрать активный поисковый профиль\n` +
-            `/saved — Просмотреть сохранённые вакансии\n` +
-            `/applied — Вакансии, на которые вы откликнулись\n` +
-            `/lang &lt;ru|en&gt; — Переключить язык бота\n` +
-            `/disconnect — Отключить бота`
-        );
-      } else {
-        await tgSend(
-          chatId,
-          `<b>Commands for ${BRAND_NAME}:</b>\n\n` +
-            `/start — Connection status\n` +
-            `/profiles — Switch search profile\n` +
-            `/saved — Saved vacancies\n` +
-            `/applied — Applied vacancies\n` +
-            `/lang &lt;ru|en&gt; — Switch bot language\n` +
-            `/disconnect — Disconnect bot`
-        );
-      }
-      return NextResponse.json({ ok: true });
-    }
-
-    // ═══════════════════════════════════════════════════════════
-    // CALLBACK QUERIES (inline keyboard buttons)
-    // ═══════════════════════════════════════════════════════════
-    const cb = update.callback_query;
-    if (!cb) return NextResponse.json({ ok: true });
-
-    const cbData = cb.data ?? "";
-    const cbChatId = cb.message?.chat?.id?.toString() || cb.from?.id?.toString();
-    const isRuFallback = Boolean(cb.from?.language_code?.toLowerCase().startsWith("ru"));
-
-    if (!cbChatId) {
-      await tgAnswerCallback(cb.id, "Invalid request", true);
-      return NextResponse.json({ ok: true });
-    }
-
-    const linked = await withRetry(() =>
-      prisma.telegramLink.findFirst({
-        where: { telegramChatId: cbChatId, isActive: true },
-      })
-    );
-
-    // STRICT DISCONNECTED GUARD FOR ALL BUTTON CLICKS
-    if (!linked) {
-      await tgAnswerCallback(
-        cb.id,
-        isRuFallback
-          ? "Бот отключён! Сначала подключите аккаунт через /link."
-          : "Bot disconnected! Please connect your account first via /link.",
-        true
-      );
-      await sendDisconnectedNotice(cbChatId, isRuFallback);
-      return NextResponse.json({ ok: true });
-    }
-
-    const colonIdx = cbData.indexOf(":");
-    if (colonIdx === -1) {
-      await tgAnswerCallback(cb.id, "Unknown action");
-      return NextResponse.json({ ok: true });
-    }
-
-    const action = cbData.slice(0, colonIdx);
-    const targetId = cbData.slice(colonIdx + 1);
-    if (!targetId) {
-      await tgAnswerCallback(cb.id, "Invalid action request");
-      return NextResponse.json({ ok: true });
-    }
-
-    const lang: string = linked.language === "ru" ? "ru" : "en";
-    const isRu = lang === "ru";
-
-    console.log(`[Webhook] Callback: action="${action}" id="${targetId}" user="${linked.userId}" lang="${lang}"`);
-
-    let reply: string;
-    let toast: string;
-
-    switch (action) {
-      case "approve":
-        reply = await handleApprove(targetId, linked.userId, lang);
-        toast = isRu ? "Отклик отправлен!" : "Applied!";
-        break;
-
-      case "profile": {
-        const pref = await withRetry(() =>
-          prisma.searchPreference.findFirst({
-            where: { id: targetId, userId: linked.userId },
-          })
-        );
-        if (pref) {
-          await withRetry(() =>
-            prisma.searchPreference.updateMany({ where: { userId: linked.userId }, data: { isActive: false } })
-          );
-          await withRetry(() =>
-            prisma.searchPreference.update({ where: { id: targetId, userId: linked.userId }, data: { isActive: true } })
-          );
-          reply = isRu ? `[Активен] Профиль: ${pref.name}` : `[Active] Profile: ${pref.name}`;
-          toast = isRu ? "Профиль обновлен" : "Profile updated";
-        } else {
-          reply = isRu ? "[Ошибка] Профиль не найден." : "[Error] Profile not found.";
-          toast = isRu ? "Профиль не найден" : "Profile not found";
-        }
-        break;
-      }
-
-      case "skip":
-        reply = await handleSkip(targetId, linked.userId, lang);
-        toast = isRu ? "Пропущено" : "Skipped";
-        break;
-
-      case "save":
-        reply = await handleSave(targetId, linked.userId, lang);
-        toast = isRu ? "Сохранено" : "Saved";
-        break;
-
-      case "edit":
-        await tgAnswerCallback(cb.id, isRu ? "Генерация нового письма..." : "Regenerating...");
-        reply = await handleEdit(targetId, linked.userId, lang);
-        if (cbChatId) await tgSend(cbChatId, reply);
-        return NextResponse.json({ ok: true });
-
-      case "edit_man":
-        await tgAnswerCallback(cb.id, isRu ? "Введите текст письма..." : "Please type your cover letter...");
-        if (cbChatId) {
-          const forceReplyMarkup = { force_reply: true, selective: true };
-          await tgSend(
-            cbChatId,
-            isRu
-              ? `Ответьте на это сообщение, чтобы вручную изменить сопроводительное письмо для ID:\n${targetId}`
-              : `Reply to this message to manually edit cover letter for Vacancy ID:\n${targetId}`,
-            { reply_markup: forceReplyMarkup }
-          );
-        }
-        return NextResponse.json({ ok: true });
-
-      default:
-        await tgAnswerCallback(cb.id, "Unknown");
-        return NextResponse.json({ ok: true });
-    }
-
-    await tgAnswerCallback(cb.id, toast);
-    if (cbChatId && reply) await tgSend(cbChatId, reply);
-
-    return NextResponse.json({ ok: true });
-  } catch (err) {
-    console.error("[Webhook] Unhandled error:", err);
-    return NextResponse.json({ ok: true }); // Always 200 for Telegram
+    if (cb) await handleCallback(cb, chatId, answer);
+    else if (message) await handleMessage(message, chatId);
+  } catch (error) {
+    // Avoid logging chat contents, link tokens, or database records.
+    console.error("[Webhook] Update failed", error instanceof Error ? error.name : "UnknownError");
+    const ru = (cb?.from ?? message?.from)?.language_code?.startsWith("ru");
+    const notice = ru ? "Не удалось выполнить действие. Попробуйте ещё раз." : "Action failed. Please try again.";
+    if (cb && !answered) await answer(notice, true);
+    else await tgSend(chatId, notice);
   }
+  return NextResponse.json({ ok: true });
 }

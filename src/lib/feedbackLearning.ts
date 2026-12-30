@@ -132,76 +132,26 @@ export async function getSimilarFeedbackExamples(
   }
 }
 
-/**
- * Saves user feedback for a vacancy.
- *
- * Actions performed atomically (in sequence, not in a transaction to keep
- * the code simple — all three are idempotent enough for our use case):
- *  1. Creates a VacancyFeedback row with the action and optional reason
- *  2. Appends an immutable ApplicationLog entry for auditing
- *  3. Updates the Vacancy.status field to reflect the new state
- *
- * Supported userAction values:
- *   "apply"     → status: applied_manual
- *   "skip"      → status: skipped
- *   "save"      → status: saved
- *   "interview" → status: applied_manual
- *   "rejected"  → status: ignored
- *
- * Fails silently — errors are logged but do not propagate.
- *
- * @param vacancyId - Internal Prisma ID of the Vacancy record
- * @param userAction - The action Nanda took on this vacancy
- * @param reason    - Optional free-text reason (especially useful for "skip")
- */
+/** A nested write commits the status, feedback and audit entry together or throws. */
 export async function saveFeedback(
   vacancyId: string,
   userAction: string,
   reason?: string,
   statusOverride?: string
 ): Promise<void> {
-  try {
-    // 1. Persist the feedback entry
-    await prisma.vacancyFeedback.create({
-      data: {
-        vacancyId,
-        userAction,
-        userReason: reason,
-      },
-    });
-
-    // 2. Write an immutable audit log entry
-    await prisma.applicationLog.create({
-      data: {
-        vacancyId,
-        action: userAction,
-        notes: reason,
-      },
-    });
-
-    // 3. Map user action to the corresponding vacancy status
-    const statusMap: Record<string, string> = {
-      apply:     "applied_manual",
-      skip:      "skipped",
-      save:      "saved",
-      interview: "applied_manual",
-      rejected:  "ignored",
-    };
-    const newStatus = statusOverride ?? statusMap[userAction] ?? "notified";
-
-    await prisma.vacancy.update({
-      where: { id: vacancyId },
-      data: { status: newStatus },
-    });
-
-    console.log(
-      `[FeedbackLearning] Saved feedback "${userAction}" for vacancy ${vacancyId}.`
-    );
-  } catch (error) {
-    console.error(
-      `[FeedbackLearning] Failed to save feedback for vacancy ${vacancyId}:`,
-      error
-    );
-    // Swallow — a feedback write failure must not crash the calling flow
-  }
+  const statusMap: Record<string, string> = {
+    apply: "applied_manual",
+    skip: "skipped",
+    save: "saved",
+    interview: "applied_manual",
+    rejected: "ignored",
+  };
+  await prisma.vacancy.update({
+    where: { id: vacancyId },
+    data: {
+      status: statusOverride ?? statusMap[userAction] ?? "notified",
+      feedbacks: { create: { userAction, userReason: reason } },
+      logs: { create: { action: userAction, notes: reason } },
+    },
+  });
 }
