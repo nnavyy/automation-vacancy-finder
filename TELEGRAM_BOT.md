@@ -77,10 +77,23 @@ npx.cmd eslint src/app/api/telegram/setup-webhook/route.ts src/app/api/telegram/
 
 Pemeriksaan produksi pada 30 Desember 2026 pukul 16.04 WIB mengonfirmasi bahwa [domain aplikasi](https://automation-vacancy-finder-phi.vercel.app/api/telegram/webhook) sudah mengarah ke [rilis dengan fitur hapus](https://vercel.com/xs-projects-5c4d7171/automation-vacancy-finder/FHL9dFjNU9X3ycmnNXbNXLaMQeM6). POST tanpa data percakapan dengan secret yang benar menghasilkan HTTP 200. Tanpa secret, server mengembalikan HTTP 401. Telegram mencatat nol pembaruan tertunda, tanpa galat terakhir, dan delapan perintah menu. Pengujian tidak melibatkan klik melalui akun Telegram pribadi.
 
-Skrip uji PostgreSQL berada di `B:\Projects\hh.jobs\hh-telegram-webhook\scratch\telegram-postgres.ts`. Pengujian memakai `npx.cmd tsx scratch/telegram-postgres.ts` dengan basis data terpisah di `127.0.0.1:55738`. Server uji sudah dihentikan. Folder `scratch/pg-check` di salinan rilis tetap tersimpan lokal dan dikecualikan dari Git dan Vercel.
+Pengujian PostgreSQL lokal memakai `npx.cmd tsx scratch/telegram-postgres.ts` dengan basis data terpisah di `127.0.0.1:55738`. Server uji sudah dihentikan. Folder `scratch/pg-check` di salinan rilis tetap tersimpan lokal dan dikecualikan dari Git dan Vercel.
 
-## Versi rilis
+## Sinkronisasi GitHub dan Vercel
 
-Cabang lokal `codex/telegram-webhook-fix` di `B:\Projects\hh.jobs\hh-telegram-webhook` berangkat dari versi produksi `e3c2642`. Commit `ba90a10` memperbaiki perintah dan tombol. Commit `2899170` menambahkan hapus dan pemulihan. Commit `27b98a1` menambahkan pilihan beberapa simpanan dan pemulihan sesuai urutan. Rilis dikirim langsung ke Vercel. GitHub `main` belum memuat perubahan cabang rilis. Sertakan perubahan cabang rilis sebelum penerapan berikutnya dari GitHub agar fitur bot tetap tersedia.
+Rilis 30 Desember 2026 berangkat dari `e3c2642`. Commit [ba90a10](https://github.com/nnavyy/automation-vacancy-finder/commit/ba90a10) memperbaiki perintah dan tombol Telegram. Commit [2899170](https://github.com/nnavyy/automation-vacancy-finder/commit/2899170) menambahkan hapus dan pemulihan. Commit [27b98a1](https://github.com/nnavyy/automation-vacancy-finder/commit/27b98a19830ee94a70937a87a92ffd58a10440f7) menambahkan pilihan beberapa simpanan dan pemulihan sesuai urutan di Telegram dan web.
 
-Ruang kerja awal menggunakan alur pengiriman yang berbeda. Di kedua versi, pengiriman kartu secara manual hanya mengubah status `new` atau `analyzed` menjadi `notified` agar status simpanan dan lamaran tetap terjaga.
+Cabang rilis menyatukan perubahan bot, halaman Saved, tes dan panduan untuk [GitHub main](https://github.com/nnavyy/automation-vacancy-finder/tree/main). Kode aplikasi dan tes sama dengan [versi yang diterapkan langsung ke Vercel](https://vercel.com/xs-projects-5c4d7171/automation-vacancy-finder/FonBXDpu8kh4bHDZHLUQSMAUeC33). Perubahan setelah `27b98a1` dalam rilis hanya memperbarui panduan. Secret tetap tersimpan di Vercel.
+
+Perintah pemeriksaan sebelum dan sesudah pengiriman dari cabang rilis adalah sebagai berikut.
+
+```powershell
+git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+git diff --check origin/main HEAD
+git diff --exit-code 27b98a1 HEAD -- src tests
+git push origin HEAD:refs/heads/main
+git ls-remote origin refs/heads/main
+git rev-parse HEAD
+```
+
+Dua perintah terakhir harus menghasilkan ID commit yang sama. Pengiriman kartu secara manual hanya mengubah status `new` atau `analyzed` menjadi `notified` agar status simpanan dan lamaran tetap terjaga.
