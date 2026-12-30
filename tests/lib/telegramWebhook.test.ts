@@ -6,7 +6,7 @@ import { buildVacancyNotificationPayload } from "@/lib/telegram";
 
 const mocks = vi.hoisted(() => ({
   link: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-  vacancy: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() },
+  vacancy: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), count: vi.fn() },
   profile: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   generate: vi.fn(),
 }));
@@ -50,8 +50,8 @@ function deliver(update: object, secret = "test-secret") {
 function message(text: string, replyText?: string) {
   return deliver({ message: { chat, from, text, reply_to_message: replyText ? { text: replyText } : undefined } });
 }
-function click(data: string) {
-  return deliver({ callback_query: { id: "cb", from, message: { chat }, data } });
+function click(data: string, message_id?: number) {
+  return deliver({ callback_query: { id: "cb", from, message: { chat, message_id }, data } });
 }
 function button(text: string) {
   const data = buttons.find(b => b.text === text)?.callback_data;
@@ -75,6 +75,7 @@ beforeEach(() => {
   mocks.profile.findMany.mockResolvedValue([{ id: "pref-b", name: "AI & Data", isActive: false }]);
   mocks.vacancy.findFirst.mockResolvedValue(vacancy);
   mocks.vacancy.findMany.mockResolvedValue([]);
+  mocks.vacancy.count.mockResolvedValue(0);
   mocks.generate.mockResolvedValue("Letter <A>");
 });
 afterEach(() => {
@@ -170,6 +171,7 @@ describe("Telegram vacancy actions", () => {
       data: { status: "saved", feedbacks: { create: { userAction: "save" } }, logs: { create: { action: "save" } } },
     });
     expect(calls("answerCallbackQuery")[0]).toMatchObject({ show_alert: false, text: "Saved for Later" });
+    expect(lastMessage().reply_markup.inline_keyboard[0][0]).toMatchObject({ text: "Remove from Saved", callback_data: "unsave:role-1:0" });
     await message("/saved");
     expect(mocks.vacancy.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: link.userId, status: "saved" } }));
     expect(lastMessage()).toMatchObject({ chat_id: "45", text: expect.stringContaining("C++ &lt;Lead&gt;") });
@@ -179,14 +181,57 @@ describe("Telegram vacancy actions", () => {
   });
 
   it("handles paginated lists, command mentions, long titles and absent analysis", async () => {
-    const rows = Array.from({ length: 11 }, () => ({ ...vacancy, title: "A".repeat(1000), analysis: null }));
-    mocks.vacancy.findMany.mockResolvedValueOnce(rows).mockResolvedValueOnce(rows.slice(10));
+    const rows = Array.from({ length: 6 }, () => ({ ...vacancy, title: "A".repeat(1000), analysis: null }));
+    mocks.vacancy.findMany.mockResolvedValueOnce(rows).mockResolvedValueOnce(rows.slice(5));
     await message(" /SAVED@TestBot ");
     expect(lastMessage().text.length).toBeLessThanOrEqual(4096);
-    await click(lastMessage().reply_markup.inline_keyboard[0][0].callback_data);
-    expect(mocks.vacancy.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 10, take: 11 }));
-    expect(lastMessage().text).toContain("11.");
-    expect(lastMessage().reply_markup.inline_keyboard[0][0].callback_data).toBe("saved:0");
+    await click(lastMessage().reply_markup.inline_keyboard.at(-1)[0].callback_data);
+    expect(mocks.vacancy.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 5, take: 6 }));
+    expect(lastMessage().text).toContain("6.");
+    expect(lastMessage().reply_markup.inline_keyboard.at(-1)[0].callback_data).toBe("saved:0");
+  });
+  it("removes exactly the selected role, refreshes the same message and can undo an empty list", async () => {
+    mocks.vacancy.findMany.mockResolvedValueOnce([vacancy]).mockResolvedValueOnce([]).mockResolvedValueOnce([vacancy]);
+    await message("/saved");
+    const remove = lastMessage().reply_markup.inline_keyboard[0][0];
+    expect(remove.text).toContain("Remove #1");
+    await click(remove.callback_data, 71);
+    expect(mocks.vacancy.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: vacancy.id, userId: link.userId, status: "saved" },
+      data: expect.objectContaining({ status: "new" }),
+    }));
+    const empty = calls("editMessageText")[0];
+    expect(empty).toMatchObject({ message_id: 71, chat_id: "45", text: "No saved vacancies yet." });
+    expect(empty.reply_markup.inline_keyboard[0][0].text).toBe("Undo removal");
+    await click(empty.reply_markup.inline_keyboard[0][0].callback_data, 71);
+    expect(mocks.vacancy.update).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { id: vacancy.id, userId: link.userId, status: "new" },
+      data: expect.objectContaining({ status: "saved" }),
+    }));
+    expect(calls("editMessageText")[1].text).toContain("Lead");
+    expect(calls("sendMessage")).toHaveLength(1);
+  });
+  it("goes back when the last role on a page is removed, including Russian chat buttons", async () => {
+    mocks.link.findFirst.mockResolvedValue({ ...link, language: "ru" });
+    mocks.vacancy.count.mockResolvedValueOnce(5);
+    mocks.vacancy.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([vacancy]);
+    await click("unsave:role-6:1", 17);
+    expect(mocks.vacancy.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 0 }));
+    const rows = calls("editMessageText")[0].reply_markup.inline_keyboard;
+    expect(rows[0][0]).toEqual({ text: "Отменить удаление", callback_data: "restore:role-6:0" });
+    expect(rows[1][0].text).toContain("Убрать №1");
+  });
+  it.each(["unsave", "restore"])("rejects stale or foreign %s buttons without changing applied records", async action => {
+    mocks.vacancy.update.mockRejectedValueOnce({ code: "P2025" });
+    await click(action + ":role-2:0", 16);
+    expect(mocks.vacancy.update).toHaveBeenCalledOnce();
+    expect(calls("answerCallbackQuery")[0].show_alert).toBe(true);
+    expect(calls("editMessageText")[0].reply_markup.inline_keyboard).toEqual([]);
+  });
+  it("falls back to a new message if Telegram refuses to edit the original", async () => {
+    botFetch.mockResolvedValueOnce(Response.json({ ok: true })).mockResolvedValueOnce(Response.json({ ok: false }, { status: 400 }));
+    await click("unsave:role-1:0", 17);
+    expect(lastMessage().reply_markup.inline_keyboard[0][0].callback_data).toBe("restore:role-1:0");
   });
   it("serves empty lists and checks all application statuses", async () => {
     await message("/saved");

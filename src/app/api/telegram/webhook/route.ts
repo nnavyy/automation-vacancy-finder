@@ -6,7 +6,6 @@ import { escapeHtml, sendMessage, truncateString } from "@/lib/telegram";
 import { BRAND_NAME } from "@/lib/brand";
 import { safeEqual } from "@/lib/timingSafe";
 import type { NormalizedVacancy, HHSalary } from "@/types";
-
 import { isWebhookSecretValid, parseTelegramCommand } from "@/lib/telegramCommands";
 
 async function tgSend(chatId: string, text: string, markup?: object) {
@@ -169,39 +168,85 @@ async function handleLinkAccount(token: string, chatId: string, username: string
   return true;
 }
 
-const listSize = 10;
+type Button = { text: string; callback_data: string };
 
-async function sendVacancies(chatId: string, userId: string, list: "saved" | "applied", page: number, isRu: boolean): Promise<boolean> {
+// Keep the list and its buttons in sync. Telegram can refuse edits to older messages.
+async function showList(chatId: string, messageId: number | undefined, text: string, rows: Button[][]) {
+  const markup = { inline_keyboard: rows };
+  if (messageId) {
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(5000),
+        body: JSON.stringify({
+          chat_id: chatId, message_id: messageId, text, parse_mode: "HTML",
+          disable_web_page_preview: true, reply_markup: markup,
+        }),
+      });
+      const result = await response.json();
+      if (result.ok || result.description?.includes("message is not modified")) return true;
+    } catch {
+      console.warn("[Webhook] Could not edit the saved list");
+    }
+  }
+  return tgSend(chatId, text, rows.length ? markup : undefined);
+}
+
+type ListUpdate = { messageId?: number; undoId?: string };
+
+async function sendVacancies(
+  chatId: string, userId: string, list: "saved" | "applied", page: number, isRu: boolean, update: ListUpdate = {},
+): Promise<boolean> {
   const saved = list === "saved";
+  const listSize = saved ? 5 : 10;
   const vacancies = await withRetry(() => prisma.vacancy.findMany({
     where: { userId, status: saved ? "saved" : { in: ["applied_manual", "applied_hh", "applied_auto"] } },
-    select: { title: true, company: true, url: true, hhId: true, analysis: { select: { matchScore: true } } },
+    select: { id: true, title: true, company: true, url: true, hhId: true, analysis: { select: { matchScore: true } } },
     orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     skip: page * listSize,
     take: listSize + 1,
   }));
 
+  if (!vacancies.length && page > 0) {
+    // Removing the last entry can empty a page. Cap the fallback to one more query.
+    const count = saved ? await prisma.vacancy.count({ where: { userId, status: "saved" } }) : 0;
+    const lastPage = Math.max(0, Math.ceil(count / listSize) - 1);
+    return sendVacancies(chatId, userId, list, Math.min(page - 1, lastPage), isRu, update);
+  }
+
+  const rows: Button[][] = [];
+  if (update.undoId) {
+    rows.push([{ text: isRu ? "Отменить удаление" : "Undo removal", callback_data: `restore:${update.undoId}:${page}` }]);
+  }
   if (!vacancies.length) {
-    if (page > 0) return sendVacancies(chatId, userId, list, 0, isRu);
     const empty = saved
       ? (isRu ? "У вас пока нет сохранённых вакансий." : "No saved vacancies yet.")
       : (isRu ? "У вас пока нет вакансий с откликами." : "No applied vacancies yet.");
-    return tgSend(chatId, empty);
+    return showList(chatId, update.messageId, empty, rows);
   }
 
   const title = saved ? (isRu ? "Сохранённые вакансии" : "Saved") : (isRu ? "Отправленные отклики" : "Applied");
   const lines = vacancies.slice(0, listSize).map((v, i) => {
+    const number = page * listSize + i + 1;
+    if (saved) {
+      rows.push([{
+        text: `${isRu ? "Убрать №" : "Remove #"}${number} · ${truncateString(v.title, 32)}`,
+        callback_data: `unsave:${v.id}:${page}`,
+      }]);
+    }
     const role = escapeHtml(truncateString(v.title, 120));
     const company = escapeHtml(truncateString(v.company || "—", 80));
     const url = v.url && /^https?:\/\/[^\s]+$/i.test(v.url) && v.url.length <= 1024
       ? v.url : (/^\d+$/.test(v.hhId) ? `https://hh.ru/vacancy/${v.hhId}` : "");
     const name = url ? `<a href="${escapeHtml(url).replace(/"/g, "&quot;")}">${role}</a>` : `<b>${role}</b>`;
-    return `${page * listSize + i + 1}. ${name}\n   ${company} • ${isRu ? "Оценка" : "Score"}: ${v.analysis?.matchScore ?? "—"}`;
+    return `${number}. ${name}\n   ${company} • ${isRu ? "Оценка" : "Score"}: ${v.analysis?.matchScore ?? "—"}`;
   });
   const nav = [];
   if (page > 0) nav.push({ text: isRu ? "Назад" : "Previous", callback_data: `${list}:${page - 1}` });
   if (vacancies.length > listSize) nav.push({ text: isRu ? "Далее" : "Next", callback_data: `${list}:${page + 1}` });
-  return tgSend(chatId, `<b>[${title}]</b>\n\n${lines.join("\n\n")}`, nav.length ? { inline_keyboard: [nav] } : undefined);
+  if (nav.length) rows.push(nav);
+  return showList(chatId, update.messageId, `<b>[${title}]</b>\n\n${lines.join("\n\n")}`, rows);
 }
 
 const actionDetails = {
@@ -340,16 +385,43 @@ async function handleCallback(cb: Callback, chatId: string, answer: (text?: stri
     return sendDisconnectedNotice(chatId, isRu);
   }
   const { userId } = linked;
-  const parsed = /^(\w+):([\w-]+)$/.exec(cb.data ?? "");
+  const parsed = /^(\w+):([\w-]+)(?::(\d{1,7}))?$/.exec(cb.data ?? "");
   if (!parsed) return answer(isRu ? "Неверная команда" : "Invalid action", true);
-  const [, action, targetId] = parsed;
+  const [, action, targetId, page] = parsed;
+  const messageId = cb.message?.message_id;
+  if (page && action !== "unsave" && action !== "restore") return answer("Invalid action", true);
 
   switch (action) {
     case "saved":
     case "applied": {
       if (!/^\d{1,7}$/.test(targetId)) return answer("Invalid page", true);
       await answer();
-      return sendVacancies(chatId, userId, action, Number(targetId), isRu);
+      return sendVacancies(chatId, userId, action, Number(targetId), isRu, { messageId });
+    }
+    case "unsave":
+    case "restore": {
+      const remove = action === "unsave";
+      // Match the dashboard toggle. An old button cannot change an application or another account's record.
+      try {
+        await prisma.vacancy.update({
+          where: { id: targetId, userId, status: remove ? "saved" : "new" },
+          data: {
+            status: remove ? "new" : "saved",
+            logs: { create: { action, notes: "Updated Saved from Telegram" } },
+          },
+          select: { id: true },
+        });
+      } catch (error) {
+        if (!(error && typeof error === "object" && "code" in error && error.code === "P2025")) throw error;
+        await answer(isRu ? "Запись уже изменилась." : "This entry has already changed.", true);
+        return sendVacancies(chatId, userId, "saved", Number(page ?? 0), isRu, { messageId });
+      }
+      await answer(remove
+        ? (isRu ? "Убрано из сохранённых" : "Removed from Saved")
+        : (isRu ? "Восстановлено" : "Restored to Saved"));
+      return sendVacancies(chatId, userId, "saved", Number(page ?? 0), isRu, {
+        messageId, undoId: remove ? targetId : undefined,
+      });
     }
     case "approve":
     case "skip":
@@ -366,7 +438,11 @@ async function handleCallback(cb: Callback, chatId: string, answer: (text?: stri
       await answer(title);
       const role = escapeHtml(truncateString(vacancy.title, 160));
       const company = escapeHtml(truncateString(vacancy.company ?? "—", 100));
-      return tgSend(chatId, `<b>[${title}]</b>\n\n${role}\n${company}`);
+      const markup = action === "save" ? { inline_keyboard: [
+        [{ text: isRu ? "Убрать из сохранённых" : "Remove from Saved", callback_data: `unsave:${targetId}:0` }],
+        [{ text: isRu ? "Сохранённые вакансии" : "View Saved", callback_data: "saved:0" }],
+      ] } : undefined;
+      return tgSend(chatId, `<b>[${title}]</b>\n\n${role}\n${company}`, markup);
     }
     case "profile": {
       const pref = await withRetry(() => prisma.searchPreference.findFirst({
