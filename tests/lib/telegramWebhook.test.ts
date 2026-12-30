@@ -6,10 +6,15 @@ import { buildVacancyNotificationPayload } from "@/lib/telegram";
 
 const mocks = vi.hoisted(() => ({
   link: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-  vacancy: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), count: vi.fn() },
+  vacancy: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn(), count: vi.fn() },
   profile: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
-  generate: vi.fn(),
+  generate: vi.fn(), remove: vi.fn(), undo: vi.fn(),
 }));
+vi.mock("@/lib/savedActions", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/savedActions")>(),
+  removeSaved: mocks.remove, undoSaved: mocks.undo,
+}));
+const receipt = "ab".repeat(16);
 vi.mock("@/lib/db", () => ({
   default: {
     telegramLink: mocks.link, vacancy: mocks.vacancy, searchPreference: mocks.profile,
@@ -50,8 +55,8 @@ function deliver(update: object, secret = "test-secret") {
 function message(text: string, replyText?: string) {
   return deliver({ message: { chat, from, text, reply_to_message: replyText ? { text: replyText } : undefined } });
 }
-function click(data: string, message_id?: number) {
-  return deliver({ callback_query: { id: "cb", from, message: { chat, message_id }, data } });
+function click(data: string, message_id?: number, reply_markup?: object) {
+  return deliver({ callback_query: { id: "cb", from, message: { chat, message_id, reply_markup }, data } });
 }
 function button(text: string) {
   const data = buttons.find(b => b.text === text)?.callback_data;
@@ -76,6 +81,8 @@ beforeEach(() => {
   mocks.vacancy.findFirst.mockResolvedValue(vacancy);
   mocks.vacancy.findMany.mockResolvedValue([]);
   mocks.vacancy.count.mockResolvedValue(0);
+  mocks.remove.mockResolvedValue({ ids: [vacancy.id], receipt });
+  mocks.undo.mockResolvedValue({ ids: [vacancy.id], receipt: null });
   mocks.generate.mockResolvedValue("Letter <A>");
 });
 afterEach(() => {
@@ -196,18 +203,12 @@ describe("Telegram vacancy actions", () => {
     const remove = lastMessage().reply_markup.inline_keyboard[0][0];
     expect(remove.text).toContain("Remove #1");
     await click(remove.callback_data, 71);
-    expect(mocks.vacancy.update).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: vacancy.id, userId: link.userId, status: "saved" },
-      data: expect.objectContaining({ status: "new" }),
-    }));
+    expect(mocks.remove).toHaveBeenCalledWith(link.userId, [vacancy.id]);
     const empty = calls("editMessageText")[0];
     expect(empty).toMatchObject({ message_id: 71, chat_id: "45", text: "No saved vacancies yet." });
-    expect(empty.reply_markup.inline_keyboard[0][0].text).toBe("Undo removal");
+    expect(empty.reply_markup.inline_keyboard[0][0].text).toBe("Undo removal (1)");
     await click(empty.reply_markup.inline_keyboard[0][0].callback_data, 71);
-    expect(mocks.vacancy.update).toHaveBeenLastCalledWith(expect.objectContaining({
-      where: { id: vacancy.id, userId: link.userId, status: "new" },
-      data: expect.objectContaining({ status: "saved" }),
-    }));
+    expect(mocks.undo).toHaveBeenCalledWith(link.userId, receipt);
     expect(calls("editMessageText")[1].text).toContain("Lead");
     expect(calls("sendMessage")).toHaveLength(1);
   });
@@ -218,21 +219,70 @@ describe("Telegram vacancy actions", () => {
     await click("unsave:role-6:1", 17);
     expect(mocks.vacancy.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 0 }));
     const rows = calls("editMessageText")[0].reply_markup.inline_keyboard;
-    expect(rows[0][0]).toEqual({ text: "Отменить удаление", callback_data: "restore:role-6:0" });
+    expect(rows[0][0]).toEqual({ text: "Отменить удаление (1)", callback_data: "undo:" + receipt + ":1" });
     expect(rows[1][0].text).toContain("Убрать №1");
   });
   it.each(["unsave", "restore"])("rejects stale or foreign %s buttons without changing applied records", async action => {
-    mocks.vacancy.update.mockRejectedValueOnce({ code: "P2025" });
+    mocks.remove.mockResolvedValueOnce({ ids: [], receipt: null });
+    mocks.vacancy.updateMany.mockResolvedValueOnce({ count: 0 });
     await click(action + ":role-2:0", 16);
-    expect(mocks.vacancy.update).toHaveBeenCalledOnce();
+    if (action === "restore") expect(mocks.vacancy.updateMany).toHaveBeenCalledWith({
+      where: { id: "role-2", userId: link.userId, status: "new" }, data: { status: "saved" },
+    });
     expect(calls("answerCallbackQuery")[0].show_alert).toBe(true);
     expect(calls("editMessageText")[0].reply_markup.inline_keyboard).toEqual([]);
   });
   it("falls back to a new message if Telegram refuses to edit the original", async () => {
     botFetch.mockResolvedValueOnce(Response.json({ ok: true })).mockResolvedValueOnce(Response.json({ ok: false }, { status: 400 }));
     await click("unsave:role-1:0", 17);
-    expect(lastMessage().reply_markup.inline_keyboard[0][0].callback_data).toBe("restore:role-1:0");
+    expect(lastMessage().reply_markup.inline_keyboard[0][0].callback_data).toBe("undo:" + receipt + ":0");
   });
+  it("toggles just the keyboard, removes marked IDs even after reordering, then undoes the batch", async () => {
+    const roles = [vacancy, { ...vacancy, id: "b" }, { ...vacancy, id: "c" }];
+    mocks.vacancy.findMany.mockResolvedValue(roles);
+    await message("/saved");
+    await click(lastMessage().reply_markup.inline_keyboard.at(-1)[0].callback_data, 17);
+    const initial = calls("editMessageText").at(-1).reply_markup;
+    await click(initial.inline_keyboard[0][0].callback_data, 17, initial);
+    const one = calls("editMessageReplyMarkup").at(-1).reply_markup;
+    await click(one.inline_keyboard[2][0].callback_data, 17, one);
+    const two = calls("editMessageReplyMarkup").at(-1).reply_markup;
+    expect(two.inline_keyboard.at(-1)[0].text).toBe("Remove (2)");
+    expect(mocks.vacancy.findMany).toHaveBeenCalledTimes(2);
+    expect(mocks.remove).not.toHaveBeenCalled();
+    mocks.vacancy.findMany.mockResolvedValueOnce([{ ...vacancy, id: "d" }, roles[1]]);
+    mocks.remove.mockResolvedValueOnce({ ids: [vacancy.id, "c"], receipt });
+    await click(two.inline_keyboard.at(-1)[0].callback_data, 17, two);
+    expect(mocks.remove).toHaveBeenCalledWith(link.userId, [vacancy.id, "c"]);
+    const undo = calls("editMessageText").at(-1).reply_markup.inline_keyboard[0][0];
+    expect(undo.text).toBe("Undo removal (2)");
+    expect(undo.callback_data.length).toBeLessThanOrEqual(64);
+    await click(undo.callback_data, 17);
+    expect(mocks.undo).toHaveBeenCalledWith(link.userId, receipt);
+    expect(calls("sendMessage")).toHaveLength(1);
+  });
+
+  it("selects and clears the current page and goes back without a write", async () => {
+    mocks.vacancy.findMany.mockResolvedValue([vacancy, { ...vacancy, id: "b" }]);
+    await click("choose:3", 91);
+    const initial = calls("editMessageText").at(-1).reply_markup;
+    await click("all:3", 91, initial);
+    const selected = calls("editMessageReplyMarkup").at(-1).reply_markup;
+    expect(selected.inline_keyboard.at(-1)[0].text).toBe("Remove (2)");
+    await click("clear:3", 91, selected);
+    const cleared = calls("editMessageReplyMarkup").at(-1).reply_markup;
+    expect(cleared).toEqual(initial);
+    await click(cleared.inline_keyboard.at(-1)[0].callback_data, 91, cleared);
+    expect(mocks.vacancy.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 15 }));
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("never guesses which rows were selected when a message is inaccessible", async () => {
+    await click("remove:0", 12);
+    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(calls("answerCallbackQuery")[0].show_alert).toBe(true);
+  });
+
   it("serves empty lists and checks all application statuses", async () => {
     await message("/saved");
     expect(lastMessage().text).toContain("No saved");

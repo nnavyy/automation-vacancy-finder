@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma, { withRetry } from "@/lib/db";
+import { receiptId, removeSaved, undoSaved } from "@/lib/savedActions";
 import { saveFeedback } from "@/lib/feedbackLearning";
 import { buildRuleBasedResult, generateCoverLetter } from "@/lib/aiAnalyzer";
 import { escapeHtml, sendMessage, truncateString } from "@/lib/telegram";
@@ -79,7 +80,7 @@ interface TelegramUpdate {
   callback_query?: {
     id: string;
     from: { id: number; username?: string; language_code?: string };
-    message?: { message_id: number; chat: { id: number } };
+    message?: { message_id: number; chat: { id: number }; reply_markup?: { inline_keyboard: Button[][] } };
     data?: string;
   };
 }
@@ -193,7 +194,48 @@ async function showList(chatId: string, messageId: number | undefined, text: str
   return tgSend(chatId, text, rows.length ? markup : undefined);
 }
 
-type ListUpdate = { messageId?: number; undoId?: string };
+type Choice = { id: string; label: string; selected: boolean };
+type ListUpdate = { messageId?: number; choosing?: boolean; undo?: { receipt: string; count: number; page: number } };
+
+function selectionRows(choices: Choice[], page: number, isRu: boolean): Button[][] {
+  const n = choices.filter(c => c.selected).length;
+  const all = n === choices.length;
+  const rows = choices.map(c => [{
+    text: `${c.selected ? "✓" : "◯"}  ${c.label}`,
+    callback_data: `${c.selected ? "unpick" : "pick"}:${c.id}:${page}`,
+  }]);
+  rows.push([
+    { text: isRu ? "‹ Назад" : "‹ Back", callback_data: `saved:${page}` },
+    { text: all ? (isRu ? "Снять выбор" : "Clear") : (isRu ? "Выбрать все" : "Select all"),
+      callback_data: `${all ? "clear" : "all"}:${page}` },
+  ]);
+  if (n) rows.push([{ text: `${isRu ? "Убрать" : "Remove"} (${n})`, callback_data: `remove:${page}` }]);
+  return rows;
+}
+
+// Use the buttons on the actual message as a snapshot. A new vacancy arriving
+// between taps must not change which IDs the user marked for removal.
+function readChoices(cb: Callback, page: number): Choice[] {
+  const choices: Choice[] = [];
+  for (const button of cb.message?.reply_markup?.inline_keyboard.flat() ?? []) {
+    const match = /^(pick|unpick):([\w-]{1,48}):(\d{1,7})$/.exec(button.callback_data);
+    if (match && Number(match[3]) === page) {
+      choices.push({ id: match[2], label: button.text.replace(/^[✓◯]\s*/, ""), selected: match[1] === "unpick" });
+    }
+  }
+  return choices.length <= 5 ? choices : [];
+}
+
+async function editSelection(chatId: string, messageId: number, rows: Button[][]) {
+  const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/editMessageReplyMarkup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(4000),
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: rows } }),
+  });
+  const result = await response.json();
+  if (!result.ok && !result.description?.includes("message is not modified")) throw new Error("Keyboard update failed");
+}
 
 async function sendVacancies(
   chatId: string, userId: string, list: "saved" | "applied", page: number, isRu: boolean, update: ListUpdate = {},
@@ -216,8 +258,12 @@ async function sendVacancies(
   }
 
   const rows: Button[][] = [];
-  if (update.undoId) {
-    rows.push([{ text: isRu ? "Отменить удаление" : "Undo removal", callback_data: `restore:${update.undoId}:${page}` }]);
+  if (update.undo) {
+    const { count, receipt, page: originalPage } = update.undo;
+    rows.push([{
+      text: isRu ? `Отменить удаление (${count})` : `Undo removal (${count})`,
+      callback_data: `undo:${receipt}:${originalPage}`,
+    }]);
   }
   if (!vacancies.length) {
     const empty = saved
@@ -227,14 +273,9 @@ async function sendVacancies(
   }
 
   const title = saved ? (isRu ? "Сохранённые вакансии" : "Saved") : (isRu ? "Отправленные отклики" : "Applied");
-  const lines = vacancies.slice(0, listSize).map((v, i) => {
+  const visible = vacancies.slice(0, listSize);
+  const lines = visible.map((v, i) => {
     const number = page * listSize + i + 1;
-    if (saved) {
-      rows.push([{
-        text: `${isRu ? "Убрать №" : "Remove #"}${number} · ${truncateString(v.title, 32)}`,
-        callback_data: `unsave:${v.id}:${page}`,
-      }]);
-    }
     const role = escapeHtml(truncateString(v.title, 120));
     const company = escapeHtml(truncateString(v.company || "—", 80));
     const url = v.url && /^https?:\/\/[^\s]+$/i.test(v.url) && v.url.length <= 1024
@@ -242,11 +283,32 @@ async function sendVacancies(
     const name = url ? `<a href="${escapeHtml(url).replace(/"/g, "&quot;")}">${role}</a>` : `<b>${role}</b>`;
     return `${number}. ${name}\n   ${company} • ${isRu ? "Оценка" : "Score"}: ${v.analysis?.matchScore ?? "—"}`;
   });
+  const heading = `<b>${title}</b>  ·  ${isRu ? "Стр." : "Page"} ${page + 1}`;
+  const text = `${heading}\n\n${lines.join("\n\n")}`;
+  if (saved && update.choosing) {
+    const choices = visible.map((v, i) => ({
+      id: v.id, label: `${page * listSize + i + 1}. ${truncateString(v.title, 34)}`, selected: false,
+    }));
+    const hint = isRu ? "Выберите вакансии, которые хотите убрать." : "Select the roles to remove.";
+    return showList(chatId, update.messageId, `${text}\n\n<i>${hint}</i>`, selectionRows(choices, page, isRu));
+  }
+  if (saved) {
+    const quick = visible.map((v, i) => ({
+      text: `${isRu ? "Убрать №" : "Remove #"}${page * listSize + i + 1}`,
+      callback_data: `unsave:${v.id}:${page}`,
+    }));
+    // Keep controls short enough for narrow phone screens.
+    const width = visible.length === 4 ? 2 : 3;
+    for (let i = 0; i < quick.length; i += width) rows.push(quick.slice(i, i + width));
+    if (visible.length > 1) rows.push([{
+      text: isRu ? "Выбрать несколько" : "Select multiple", callback_data: `choose:${page}`,
+    }]);
+  }
   const nav = [];
   if (page > 0) nav.push({ text: isRu ? "Назад" : "Previous", callback_data: `${list}:${page - 1}` });
   if (vacancies.length > listSize) nav.push({ text: isRu ? "Далее" : "Next", callback_data: `${list}:${page + 1}` });
   if (nav.length) rows.push(nav);
-  return showList(chatId, update.messageId, `<b>[${title}]</b>\n\n${lines.join("\n\n")}`, rows);
+  return showList(chatId, update.messageId, text, rows);
 }
 
 const actionDetails = {
@@ -389,39 +451,68 @@ async function handleCallback(cb: Callback, chatId: string, answer: (text?: stri
   if (!parsed) return answer(isRu ? "Неверная команда" : "Invalid action", true);
   const [, action, targetId, page] = parsed;
   const messageId = cb.message?.message_id;
-  if (page && action !== "unsave" && action !== "restore") return answer("Invalid action", true);
+  if (page && !["unsave", "restore", "undo", "pick", "unpick"].includes(action)) return answer("Invalid action", true);
+
+  async function finishSelection(result: Awaited<ReturnType<typeof removeSaved>>, originalPage: number) {
+    const count = result.ids.length;
+    const receipt = result.receipt;
+    const label = receipt ? (isRu ? "Убрано из сохранённых" : "Removed from Saved")
+      : (isRu ? "Восстановлено" : "Restored to Saved");
+    await Promise.all([
+      answer(count ? `${label} · ${count}` : (isRu ? "Запись уже изменилась." : "Selection already changed."), !count),
+      sendVacancies(chatId, userId, "saved", originalPage, isRu, {
+        messageId, undo: receipt ? { receipt, count, page: originalPage } : undefined,
+      }),
+    ]);
+  }
 
   switch (action) {
+    case "choose":
     case "saved":
     case "applied": {
       if (!/^\d{1,7}$/.test(targetId)) return answer("Invalid page", true);
-      await answer();
-      return sendVacancies(chatId, userId, action, Number(targetId), isRu, { messageId });
+      return Promise.all([
+        answer(),
+        sendVacancies(chatId, userId, action === "applied" ? action : "saved", Number(targetId), isRu, {
+          messageId, choosing: action === "choose",
+        }),
+      ]);
+    }
+    case "pick":
+    case "unpick":
+    case "all":
+    case "clear":
+    case "remove": {
+      const toggling = action === "pick" || action === "unpick";
+      const rawPage = toggling ? page : targetId;
+      if (!rawPage || !/^\d{1,7}$/.test(rawPage)) return answer("Invalid page", true);
+      const index = Number(rawPage);
+      const choices = readChoices(cb, index);
+      if (!messageId || !choices.length || (toggling && !choices.some(c => c.id === targetId))) {
+        await answer(isRu ? "Обновите список через /saved" : "Refresh the list with /saved", true);
+        return sendVacancies(chatId, userId, "saved", index, isRu, { messageId });
+      }
+      if (action === "remove") {
+        const ids = choices.filter(c => c.selected).map(c => c.id);
+        if (!ids.length) return answer(isRu ? "Сначала выберите вакансии" : "Select a role first", true);
+        return finishSelection(await removeSaved(userId, ids), index);
+      }
+      for (const choice of choices) {
+        if (!toggling || choice.id === targetId) choice.selected = action === "all" || action === "pick";
+      }
+      return Promise.all([answer(), editSelection(chatId, messageId, selectionRows(choices, index, isRu))]);
     }
     case "unsave":
+      return finishSelection(await removeSaved(userId, [targetId]), Number(page ?? 0));
+    case "undo":
+      if (!receiptId.test(targetId)) return answer("Invalid action", true);
+      return finishSelection(await undoSaved(userId, targetId), Number(page ?? 0));
     case "restore": {
-      const remove = action === "unsave";
-      // Match the dashboard toggle. An old button cannot change an application or another account's record.
-      try {
-        await prisma.vacancy.update({
-          where: { id: targetId, userId, status: remove ? "saved" : "new" },
-          data: {
-            status: remove ? "new" : "saved",
-            logs: { create: { action, notes: "Updated Saved from Telegram" } },
-          },
-          select: { id: true },
-        });
-      } catch (error) {
-        if (!(error && typeof error === "object" && "code" in error && error.code === "P2025")) throw error;
-        await answer(isRu ? "Запись уже изменилась." : "This entry has already changed.", true);
-        return sendVacancies(chatId, userId, "saved", Number(page ?? 0), isRu, { messageId });
-      }
-      await answer(remove
-        ? (isRu ? "Убрано из сохранённых" : "Removed from Saved")
-        : (isRu ? "Восстановлено" : "Restored to Saved"));
-      return sendVacancies(chatId, userId, "saved", Number(page ?? 0), isRu, {
-        messageId, undoId: remove ? targetId : undefined,
+      // Keep Undo buttons in messages sent before batch removal usable.
+      const restored = await prisma.vacancy.updateMany({
+        where: { id: targetId, userId, status: "new" }, data: { status: "saved" },
       });
+      return finishSelection({ ids: restored.count ? [targetId] : [], receipt: null }, Number(page ?? 0));
     }
     case "approve":
     case "skip":
